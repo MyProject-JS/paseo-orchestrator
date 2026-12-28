@@ -1,0 +1,706 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import Module from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+
+// 임시 폴더로 shared/orchestrator.ts와 server/resolve.ts를 컴파일해 실제 소스를 그대로 테스트합니다.
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-orch-test-"));
+const outDir = path.join(tmpDir, "out");
+const tsconfigPath = path.join(tmpDir, "tsconfig.json");
+fs.writeFileSync(
+  tsconfigPath,
+  JSON.stringify({
+    compilerOptions: {
+      target: "ES2022",
+      module: "CommonJS",
+      moduleResolution: "node10",
+      strict: true,
+      skipLibCheck: true,
+      esModuleInterop: true,
+      outDir,
+      baseUrl: rootDir,
+      paths: {
+        "@getpaseo/plugin": ["node_modules/@getpaseo/plugin/dist/index.d.ts"],
+      },
+    },
+    files: [
+      path.join(rootDir, "shared", "orchestrator.ts"),
+      path.join(rootDir, "server", "resolve.ts"),
+    ],
+  }),
+  "utf8",
+);
+
+// CommonJS 실행 시 zod를 플러그인 node_modules에서 찾도록 NODE_PATH 등록 및 SDK 스텁
+process.env.NODE_PATH = path.join(rootDir, "node_modules");
+Module._initPaths();
+
+const tscJs = path.join(rootDir, "node_modules", "typescript", "bin", "tsc");
+execFileSync(process.execPath, [tscJs, "-p", tsconfigPath], { stdio: "inherit" });
+
+const origLoad = Module._load;
+Module._load = function (req, parent, isMain) {
+  if (req === "@getpaseo/plugin") {
+    return { defineRpc: (x) => x, defineSettings: (x) => x };
+  }
+  return origLoad.apply(this, arguments);
+};
+
+const requireCjs = Module.createRequire(import.meta.url);
+const {
+  DEFAULT_CATEGORIES,
+  getShortModelName,
+  getUnattendedModeId,
+  groupCategories,
+  inferQuotaPool,
+  isOrchestratorActiveForWorkspace,
+  migrateOrchestratorSettings,
+} = requireCjs(
+  path.join(outDir, "shared", "orchestrator.js"),
+);
+const { matchCategory, resolveCandidateForCategory } = requireCjs(
+  path.join(outDir, "server", "resolve.js"),
+);
+
+const baseSettings = () => ({
+  enabled: true,
+  applyToAllWorkspaces: false,
+  enabledWorkspaceIds: ["wks_test"],
+  minSessionRemainingPct: 10,
+  minWeeklyRemainingPct: 10,
+  categories: DEFAULT_CATEGORIES,
+});
+
+// 2026-12-27 Paseo 모델 목록(list_models)에서 옮긴 모델별 사고 수준
+const CATALOG = {
+  antigravity: {
+    "gemini-4-carbon": ["low", "medium", "high"],
+    "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+    "gemini-helium": ["low", "medium", "high", "xhigh"],
+    "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+    "claude-opus-5-5": ["low", "medium", "high"],
+    "claude-sonnet-5-5": ["low", "medium", "high"],
+  },
+  claude: {
+    "claude-fable-5-2": ["low", "medium", "high", "xhigh", "max"],
+    "claude-opus-5-6": ["low", "medium", "high", "xhigh", "max"],
+    "claude-sonnet-5-6": ["low", "medium", "high", "xhigh", "max"],
+    "claude-haiku-5-5": ["off", "low", "medium", "high", "xhigh", "max"],
+  },
+};
+
+// SDK 실제 상태값("ready") 기준의 가용 프로바이더 맵
+const readyProviders = () => ({
+  antigravity: {
+    status: "ready",
+    enabled: true,
+    availableModels: new Set(Object.keys(CATALOG.antigravity)),
+  },
+  claude: {
+    status: "ready",
+    enabled: true,
+    availableModels: new Set(Object.keys(CATALOG.claude)),
+  },
+});
+
+const route = (categoryQuery, overrides = {}) =>
+  resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery,
+    taskSummary: "테스트",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_test",
+    ...overrides,
+  });
+
+test("1. SDK status 'ready'일 때 1순위를 선택하고 워커 라벨·프리픽스를 생성한다", () => {
+  const result = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "search",
+    taskSummary: "문서 조사",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_001",
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.rank, 1);
+  assert.equal(result.createAgentArgs.provider, "antigravity/gemini-4-neon");
+  assert.equal(result.createAgentArgs.labels["orchestra.role"], "worker");
+  assert.equal(result.createAgentArgs.labels["orchestra.gpu"], "false");
+  assert.ok(result.briefPrefix.startsWith("[ORCHESTRA_WORKER]"));
+  assert.match(result.briefPrefix, /마지막 답변에 작업 결과를 정리해 적으면 부모 에이전트에게 자동으로 전달/);
+});
+
+test("2. 프로바이더 status가 'unavailable'이면 건너뛰고 다음 순위를 선택한다", () => {
+  const providers = readyProviders();
+  providers.antigravity.status = "unavailable";
+  const result = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "search",
+    taskSummary: "웹 조사",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: providers,
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_002",
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.rank, 2);
+  assert.equal(result.createAgentArgs.provider, "claude/claude-sonnet-5-6");
+});
+
+test("3. Gemini 지갑 소진 시 1순위 Neon을 건너뛰고 2순위 Claude로 넘어간다", () => {
+  const result = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "검색",
+    taskSummary: "웹 리서치",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [
+      {
+        pool: "gemini",
+        label: "Gemini 지갑",
+        status: "available",
+        sessionRemainingPct: 0,
+        sessionResetsAt: "2099-01-01T00:00:00.000Z",
+        weeklyRemainingPct: 5,
+        weeklyResetsAt: "2099-01-01T00:00:00.000Z",
+        fetchedAt: "2026-12-26T00:00:00.000Z",
+      },
+      {
+        pool: "claude",
+        label: "Claude 지갑",
+        status: "available",
+        sessionRemainingPct: 80,
+        sessionResetsAt: "2099-01-01T00:00:00.000Z",
+        weeklyRemainingPct: 70,
+        weeklyResetsAt: "2099-01-01T00:00:00.000Z",
+        fetchedAt: "2026-12-26T00:00:00.000Z",
+      },
+    ],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_003",
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.rank, 2);
+  assert.equal(result.createAgentArgs.provider, "claude/claude-sonnet-5-6");
+  assert.equal(result.quotaPool, "claude");
+});
+
+test("4. 하위 워커(callerIsWorker=true)는 재위임이 원천 거부된다", () => {
+  const result = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "search",
+    taskSummary: "재위임 시도",
+    workspaceId: "wks_test",
+    callerIsWorker: true,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_004",
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "worker_blocked");
+});
+
+test("5. 호스트 전체 GPU 합산 1건 초과 시 차단되고 목록 조회 실패 시 Fail-Closed로 막는다", () => {
+  const busy = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "이미지 편집",
+    taskSummary: "스프라이트 생성",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 1,
+    routeId: "rt_005a",
+  });
+  assert.equal(busy.ok, false);
+  assert.equal(busy.code, "gpu_busy");
+
+  const listFailed = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "image-edit",
+    taskSummary: "스프라이트 생성",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    agentListFailed: true,
+    routeId: "rt_005b",
+  });
+  assert.equal(listFailed.ok, false);
+  assert.equal(listFailed.code, "gpu_busy");
+});
+
+test("6. 별칭('코딩', '이미지 분석', 'ComfyUI', '이미지 편집')이 정확히 매칭된다", () => {
+  const coding = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "코딩",
+    taskSummary: "기능 구현",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_006a",
+  });
+  assert.equal(coding.ok, true);
+  assert.equal(coding.category.id, "coding");
+
+  const vision = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "이미지 분석",
+    taskSummary: "UI 분석",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_006b",
+  });
+  assert.equal(vision.ok, true);
+  assert.equal(vision.category.id, "image-vision");
+
+  const edit = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "ComfyUI",
+    taskSummary: "이미지 생성",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_006c",
+  });
+  assert.equal(edit.ok, true);
+  assert.equal(edit.category.id, "image-generate");
+  assert.equal(edit.createAgentArgs.provider, "claude/claude-opus-5-6");
+  assert.equal(route("이미지 편집").category.id, "image-edit");
+});
+
+test("7. 설명문 오탐을 막고('작업'), 모호한 검색어('이미지')는 목록과 함께 거부한다", () => {
+  const notFound = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "작업",
+    taskSummary: "오탐 테스트",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_007a",
+  });
+  assert.equal(notFound.ok, false);
+  assert.equal(notFound.code, "category_not_found");
+  assert.equal(notFound.availableCategories.length, DEFAULT_CATEGORIES.length);
+
+  const ambiguous = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "이미지",
+    taskSummary: "모호성 테스트",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_007b",
+  });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.code, "category_ambiguous");
+  assert.equal(ambiguous.availableCategories.length, DEFAULT_CATEGORIES.length);
+});
+
+test("8. 지갑 추론, 스냅샷 실패 경고, 워크스페이스 옵트인 격리가 정확하다", () => {
+  assert.equal(inferQuotaPool("antigravity", "gemini-4-carbon", "auto"), "gemini");
+  assert.equal(inferQuotaPool("antigravity", "claude-opus-5-5", "auto"), "antigravity-3p");
+  assert.equal(inferQuotaPool("claude", "claude-opus-5-6", "auto"), "claude");
+
+  const snapWarn = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "search",
+    taskSummary: "스냅샷 경고 테스트",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: {},
+    providerSnapshotFailed: true,
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_008",
+  });
+  assert.equal(snapWarn.ok, true);
+  assert.ok(snapWarn.warnings.some((w) => w.includes("스냅샷 조회 실패")));
+
+  const s = baseSettings();
+  assert.equal(isOrchestratorActiveForWorkspace(s, "wks_test"), true);
+  assert.equal(isOrchestratorActiveForWorkspace(s, "wks_other_sanari"), false);
+});
+
+test("9. 성공 응답에 structuredContent.nextSteps 필수 후속 안내가 포함된다", () => {
+  const result = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "search",
+    taskSummary: "nextSteps 확인",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_009",
+  });
+  assert.equal(result.ok, true);
+  assert.ok(Array.isArray(result.nextSteps));
+  assert.equal(result.nextSteps.length, 2);
+  assert.match(result.nextSteps[0], /title/);
+  assert.match(result.nextSteps[0], /initialPrompt/);
+  assert.match(result.nextSteps[1], /agent executor error/);
+  assert.match(result.nextSteps[1], /excludeCandidates/);
+  // 2026-12-27 Gemini 지갑 소진 때 실제로 돌아온 문구
+  assert.match(result.nextSteps[1], /AI credits balance is too low/);
+  assert.match(result.nextSteps[1], /failedQuotaPools/);
+});
+
+test("10. '이미지 검수'와 '그림 분석'이 coding/image-edit 오탐 없이 image-vision으로 매칭된다", () => {
+  const review = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "이미지 검수",
+    taskSummary: "시각 검수",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_010a",
+  });
+  assert.equal(review.ok, true);
+  assert.equal(review.category.id, "image-vision");
+
+  const analyze = resolveCandidateForCategory({
+    settings: baseSettings(),
+    categoryQuery: "그림 분석",
+    taskSummary: "일러스트 분석",
+    workspaceId: "wks_test",
+    callerIsWorker: false,
+    providerMap: readyProviders(),
+    quotaSummaries: [],
+    activeCategoryWorkerCount: 0,
+    totalActiveGpuWorkerCount: 0,
+    routeId: "rt_010b",
+  });
+  assert.equal(analyze.ok, true);
+  assert.equal(analyze.category.id, "image-vision");
+});
+
+test("11. id·이름·별칭이 카테고리끼리 겹치지 않고, 모두 자기 카테고리로 연결된다", () => {
+  const owner = new Map();
+  for (const category of DEFAULT_CATEGORIES) {
+    for (const key of [category.id, category.label, ...category.aliases]) {
+      const normalized = key.trim().toLowerCase();
+      const previous = owner.get(normalized);
+      assert.ok(
+        previous === undefined || previous === category.id,
+        `"${key}"가 ${previous}와 ${category.id}에 함께 있음`,
+      );
+      owner.set(normalized, category.id);
+      const matched = matchCategory(DEFAULT_CATEGORIES, key);
+      assert.equal(matched.kind, "exact", `"${key}" 매칭 실패`);
+      assert.equal(matched.category.id, category.id);
+    }
+  }
+});
+
+test("12. 모든 카테고리의 1·2순위가 서로 다른 지갑이고, 모델과 사고 수준이 실제 목록에 있다", () => {
+  for (const category of DEFAULT_CATEGORIES) {
+    assert.ok(category.group, `${category.id}: 분류 없음`);
+    assert.ok(category.candidates.length >= 2, `${category.id}: 2순위 없음`);
+    const pools = category.candidates.map((c) => inferQuotaPool(c.provider, c.model, c.quotaPool));
+    assert.equal(new Set(pools).size, pools.length, `${category.id}: 지갑이 겹침 ${pools}`);
+    for (const c of category.candidates) {
+      const levels = CATALOG[c.provider]?.[c.model];
+      assert.ok(levels, `${category.id}: ${c.provider}/${c.model} 없음`);
+      assert.ok(levels.includes(c.thinkingOptionId), `${category.id}: ${c.model} ${c.thinkingOptionId}`);
+      assert.equal(inferQuotaPool(c.provider, c.model, "auto"), c.quotaPool);
+      assert.notEqual(c.model, "claude-opus-5-5", "실행이 계속 실패한 모델");
+    }
+  }
+});
+
+test("13. Git과 파일 정리 지시문에만 안전 문구가 붙는다", () => {
+  const git = route("git 올리기");
+  assert.equal(git.category.id, "git");
+  assert.match(git.briefPrefix, /강제 푸시/);
+  assert.match(git.briefPrefix, /\.env/);
+  assert.match(git.briefPrefix, /커밋까지만/);
+  assert.match(git.briefPrefix, /새로 생긴 파일까지 모두 올리세요/);
+  assert.match(git.briefPrefix, /100MB가 넘는 파일은 빼고/);
+  assert.match(route("파일 정리").briefPrefix, /지우기와 덮어쓰기는 지시문에 적힌 파일만/);
+  const coding = route("코딩").briefPrefix;
+  assert.doesNotMatch(coding, /강제 푸시|지우기와 덮어쓰기|올릴 파일/);
+  assert.match(coding, /보고는 한국어로/);
+});
+
+test("14. GPU 카테고리는 5개이고 서로 다른 GPU 작업도 합쳐서 1건만 허용한다", () => {
+  const gpu = DEFAULT_CATEGORIES.filter((c) => c.requiresLocalGpu);
+  assert.deepEqual(gpu.map((c) => c.id).sort(), [
+    "ai-setup",
+    "animation",
+    "blender-3d",
+    "image-edit",
+    "image-generate",
+  ]);
+  for (const category of gpu) {
+    assert.equal(category.maxConcurrent, 1);
+    assert.equal(route(category.id, { totalActiveGpuWorkerCount: 1 }).code, "gpu_busy");
+    assert.match(route(category.id).briefPrefix, /nvidia-smi/);
+  }
+  assert.equal(route("coding", { totalActiveGpuWorkerCount: 1 }).ok, true);
+});
+
+test("15. 이미지 원칙은 이미지 작업에만 붙고, 입력 파일이 없어도 실패로 몰지 않는다", () => {
+  const withImageRule = DEFAULT_CATEGORIES.filter((c) =>
+    route(c.id).briefPrefix.includes("이미지 작업 원칙"),
+  ).map((c) => c.id);
+  assert.deepEqual(withImageRule.sort(), [
+    "animation",
+    "blender-3d",
+    "image-edit",
+    "image-generate",
+    "image-read",
+    "image-vision",
+  ]);
+  assert.match(route("image-generate").briefPrefix, /입력 파일이 지정돼 있으면/);
+});
+
+test("16. 화면용 묶음은 빠뜨리는 카테고리가 없고, 짧은 모델 이름이 읽기 쉽게 나온다", () => {
+  const groups = groupCategories([
+    ...DEFAULT_CATEGORIES,
+    { ...DEFAULT_CATEGORIES[0], id: "custom-1", label: "음성 작업", group: "" },
+  ]);
+  assert.deepEqual(
+    groups.map((g) => [g.name, g.categories.length]),
+    [
+      ["사소한 작업", 6],
+      ["글·문서", 3],
+      ["조사", 3],
+      ["개발", 7],
+      ["이미지·영상·3D", 8],
+      ["직접 추가한 작업", 1],
+    ],
+  );
+  assert.equal(getShortModelName("claude-haiku-5-5"), "Haiku 5.5");
+  assert.equal(getShortModelName("gemini-4-neon"), "Gemini 4 Neon");
+  assert.equal(getShortModelName("gemini-helium"), "Gemini Helium");
+});
+
+test("17. 모든 카테고리 후보의 권한 모드가 bypassPermissions/full-access로 통일돼 있다", () => {
+  for (const category of DEFAULT_CATEGORIES) {
+    for (const c of category.candidates) {
+      assert.equal(
+        c.modeId,
+        getUnattendedModeId(c.provider),
+        `${category.id}: ${c.provider}/${c.model} 권한 모드 불일치 (${c.modeId})`,
+      );
+    }
+  }
+  assert.equal(getUnattendedModeId("claude"), "bypassPermissions");
+  assert.equal(getUnattendedModeId("antigravity"), "full-access");
+});
+
+test("18. v1→v2 마이그레이션 보존·권한 승격 및 Fable 전용 한도 소진 시 자동 폴백이 동작한다", () => {
+  const migrated = migrateOrchestratorSettings(
+    {
+      enabled: true,
+      applyToAllWorkspaces: false,
+      enabledWorkspaceIds: ["wks_custom_123"],
+      minSessionRemainingPct: 15,
+      minWeeklyRemainingPct: 10,
+      categories: [
+        {
+          ...DEFAULT_CATEGORIES[0],
+          candidates: [{ provider: "claude", model: "claude-haiku-5-5", modeId: "auto", quotaPool: "claude" }],
+        },
+        {
+          id: "custom-audio",
+          label: "음성 작업",
+          group: "",
+          description: "커스텀 카테고리",
+          aliases: ["음성"],
+          requiresLocalGpu: false,
+          maxConcurrent: null,
+          candidates: [
+            { provider: "claude", model: "claude-sonnet-5-6", modeId: "auto", thinkingOptionId: "medium", quotaPool: "claude" },
+          ],
+        },
+      ],
+    },
+    1,
+  );
+  assert.deepEqual(migrated.enabledWorkspaceIds, ["wks_custom_123"]);
+  assert.equal(migrated.minSessionRemainingPct, 15);
+  assert.equal(migrated.categories.length, DEFAULT_CATEGORIES.length + 1);
+  const custom = migrated.categories.find((c) => c.id === "custom-audio");
+  assert.equal(custom.candidates[0].modeId, "bypassPermissions");
+
+  // Fable 5.2 전용 주간 한도가 0%이면 2순위 Gemini 4 Neon으로 자동 폴백(커스텀 Fable 1순위 설정으로 검증)
+  const fableSettings = {
+    ...baseSettings(),
+    categories: DEFAULT_CATEGORIES.map((category) =>
+      category.id === "planning"
+        ? {
+            ...category,
+            candidates: [
+              {
+                provider: "claude",
+                model: "claude-fable-5-2",
+                modeId: "bypassPermissions",
+                thinkingOptionId: "high",
+                quotaPool: "claude",
+              },
+              ...category.candidates.slice(1),
+            ],
+          }
+        : category,
+    ),
+  };
+  const planningFallback = route("planning", {
+    settings: fableSettings,
+    quotaSummaries: [
+      {
+        pool: "claude",
+        label: "Claude 지갑",
+        status: "available",
+        sessionRemainingPct: 80,
+        sessionResetsAt: "2099-01-01T00:00:00.000Z",
+        weeklyRemainingPct: 90,
+        weeklyResetsAt: "2099-01-01T00:00:00.000Z",
+        fableWeeklyRemainingPct: 0,
+        fableWeeklyResetsAt: "2099-01-01T00:00:00.000Z",
+        fetchedAt: "2026-12-28T00:00:00.000Z",
+      },
+    ],
+  });
+  assert.equal(planningFallback.ok, true);
+  assert.equal(planningFallback.rank, 2);
+  assert.equal(planningFallback.createAgentArgs.provider, "antigravity/gemini-4-neon");
+  assert.equal(planningFallback.createAgentArgs.settings.modeId, "full-access");
+});
+
+test("19. v2→v3 마이그레이션은 사용자 수정을 보존하면서 Fable 3칸만 Opus 5.6으로 교체하고 모든 카테고리에 안전 문구가 붙는다", () => {
+  const v2Categories = DEFAULT_CATEGORIES.map((cat) => {
+    if (cat.id === "planning" || cat.id === "debug") {
+      return {
+        ...cat,
+        candidates: [
+          {
+            provider: "claude",
+            model: "claude-fable-5-2",
+            modeId: "bypassPermissions",
+            thinkingOptionId: "high",
+            quotaPool: "claude",
+          },
+          ...cat.candidates.slice(1),
+        ],
+      };
+    }
+    if (cat.id === "research") {
+      return {
+        ...cat,
+        candidates: [
+          cat.candidates[0],
+          {
+            provider: "claude",
+            model: "claude-fable-5-2",
+            modeId: "bypassPermissions",
+            thinkingOptionId: "high",
+            quotaPool: "claude",
+          },
+          ...cat.candidates.slice(2),
+        ],
+      };
+    }
+    if (cat.id === "search") {
+      // 사용자가 직접 1순위를 Carbon으로 바꾼 상태
+      return {
+        ...cat,
+        candidates: [
+          {
+            provider: "antigravity",
+            model: "gemini-4-carbon",
+            modeId: "full-access",
+            thinkingOptionId: "high",
+            quotaPool: "gemini",
+          },
+          ...cat.candidates.slice(1),
+        ],
+      };
+    }
+    return cat;
+  });
+
+  const migrated = migrateOrchestratorSettings(
+    {
+      enabled: true,
+      applyToAllWorkspaces: false,
+      enabledWorkspaceIds: ["wks_keep_1", "wks_keep_2"],
+      minSessionRemainingPct: 12,
+      minWeeklyRemainingPct: 8,
+      categories: v2Categories,
+    },
+    2,
+  );
+
+  assert.deepEqual(migrated.enabledWorkspaceIds, ["wks_keep_1", "wks_keep_2"]);
+  assert.equal(migrated.minSessionRemainingPct, 12);
+  assert.equal(migrated.categories.find((c) => c.id === "planning").candidates[0].model, "claude-opus-5-6");
+  assert.equal(migrated.categories.find((c) => c.id === "planning").candidates[0].thinkingOptionId, "high");
+  assert.equal(migrated.categories.find((c) => c.id === "debug").candidates[0].model, "claude-opus-5-6");
+  assert.equal(migrated.categories.find((c) => c.id === "research").candidates[1].model, "claude-opus-5-6");
+  // 사용자가 수정한 search 1순위는 그대로 유지
+  assert.equal(migrated.categories.find((c) => c.id === "search").candidates[0].model, "gemini-4-carbon");
+
+  // 모든 카테고리의 지시문에 무인 실행 안전 문구가 포함됨
+  for (const category of DEFAULT_CATEGORIES) {
+    const res = route(category.id);
+    assert.equal(res.ok, true, `${category.id} 라우팅 실패`);
+    assert.ok(
+      res.briefPrefix.includes("확인 창 없이 실행되는 설정입니다"),
+      `${category.id}: 공통 안전 문구 누락`,
+    );
+  }
+});
+
+test.after(() => {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

@@ -1,0 +1,9 @@
+{
+  "id": "paseo-orchestrator",
+  "name": "Orchestrator",
+  "description": "작업 유형별 모델 우선순위 설정 및 쿼터·폴백 기반 자동 작업 배정 오케스트레이터",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.22.4"
+  }
+}
