@@ -1,7 +1,10 @@
 import { stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
-import type { PaseoApi } from "@getpaseo/client";
+import {
+  defineAgentTool,
+  type AgentToolContext,
+  type PluginServerContext,
+} from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
   DEFAULT_CATEGORIES,
@@ -160,7 +163,7 @@ function extractRemainingPct(
  * 프로바이더 스냅샷과 캐시된 사용량을 안전하게 조회합니다.
  * loading 중인 프로바이더가 있으면 waitForReady로 최대 3초 대기해 오탐을 방지합니다.
  */
-async function readProvidersAndUsage(paseo: PaseoApi) {
+async function readProvidersAndUsage(paseo: AgentToolContext["paseo"]) {
   const [snapshotRes, usageRes] = await Promise.allSettled([
     paseo.providers.snapshot(),
     // 강제 갱신 옵션을 넘기지 않고 호스트 캐시만 읽어 Antigravity 수동 정책을 준수합니다.
