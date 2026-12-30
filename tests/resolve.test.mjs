@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import Module from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -57,6 +58,9 @@ const {
 } = requireCjs(path.join(outDir, "shared", "auto-rank.js"));
 const { matchCategory, resolveCandidateForCategory } = requireCjs(
   path.join(outDir, "server", "resolve.js"),
+);
+const { loadToolServerRegistry, selectToolServers } = requireCjs(
+  path.join(outDir, "server", "tool-servers.js"),
 );
 
 const baseSettings = () => ({
@@ -371,14 +375,15 @@ test("9. 성공 응답에 structuredContent.nextSteps 필수 후속 안내가 �
   });
   assert.equal(result.ok, true);
   assert.ok(Array.isArray(result.nextSteps));
-  assert.equal(result.nextSteps.length, 2);
+  assert.equal(result.nextSteps.length, 3);
   assert.match(result.nextSteps[0], /title/);
   assert.match(result.nextSteps[0], /initialPrompt/);
   assert.match(result.nextSteps[1], /agent executor error/);
-  assert.match(result.nextSteps[1], /excludeCandidates/);
+  assert.match(result.nextSteps[1], /retryOf에 "rt_009"/);
   // 2026-12-27 Gemini 지갑 소진 때 실제로 돌아온 문구
   assert.match(result.nextSteps[1], /AI credits balance is too low/);
   assert.match(result.nextSteps[1], /failedQuotaPools/);
+  assert.match(result.nextSteps[2], /검증:/);
 });
 
 test("10. '이미지 검수'와 '그림 분석'이 coding/image-edit 오탐 없이 image-vision으로 매칭된다", () => {
@@ -1175,5 +1180,200 @@ test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 �
     assert.match(recOut.text, /gpt-6\.3-astra/);
   } finally {
     cleanup();
+  }
+});
+
+const BLENDER = { type: "stdio", command: "blender-mcp", args: [], env: { TOKEN: "secret" } };
+const blenderRegistry = () => new Map([["blender", { config: BLENDER, owners: ["claude"] }]]);
+
+test("24. 도구를 붙일 수 없는 프로바이더는 건너뛰고, 이미 도구를 가진 프로바이더는 그대로 쓴다", () => {
+  const options = {
+    toolRegistry: blenderRegistry(),
+    toolUnsupportedProviders: new Set(["claude", "antigravity"]),
+  };
+  const native = route("blender-3d", options);
+  assert.equal(native.createAgentArgs.provider, "claude/claude-opus-5-6");
+  assert.equal(native.createAgentArgs.labels["orchestra.tools"], "blender");
+  assert.match(native.briefPrefix, /전용 도구: blender/);
+
+  const blocked = route("blender-3d", {
+    ...options,
+    excludeCandidates: ["claude/claude-opus-5-6"],
+  });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.skipped.at(-1).reason, /blender.*붙일 수 없음/);
+
+  const unregistered = route("blender-3d", { toolRegistry: new Map() });
+  assert.equal(unregistered.ok, true);
+  assert.match(unregistered.warnings.join(), /등록되지 않은 도구 서버\(blender\)/);
+});
+
+test("25. 코드 검수는 작성자와 다른 회사 모델을 먼저 고르고, 없을 때만 경고와 함께 같은 회사를 쓴다", () => {
+  const byGemini = route("code-review", { authorModels: ["antigravity/gemini-4-neon"] });
+  assert.equal(byGemini.createAgentArgs.provider, "claude/claude-opus-5-6");
+  assert.equal(byGemini.rank, 2);
+  assert.match(byGemini.fallbackReason, /1순위.*같은 회사/);
+
+  const byClaude = route("code-review", { authorModels: ["claude/claude-opus-5-6"] });
+  assert.equal(byClaude.createAgentArgs.provider, "antigravity/gemini-4-neon");
+  assert.equal(byClaude.skipped.length, 0);
+
+  const onlySameVendor = route("code-review", {
+    authorModels: ["claude/claude-opus-5-6"],
+    excludeCandidates: ["antigravity/gemini-4-neon"],
+  });
+  assert.equal(onlySameVendor.createAgentArgs.provider, "claude/claude-opus-5-6");
+  assert.match(onlySameVendor.warnings.join(), /독립된 검수로 보기 어렵습니다/);
+
+  // 검수 카테고리가 아니면 작성자 정보가 순위를 바꾸지 않습니다.
+  assert.equal(route("coding", { authorModels: ["claude/claude-opus-5-6"] }).rank, 1);
+});
+
+test("26. 결과 확인 방식에 맞는 지시와 후속 절차가 붙고, 필요 없는 작업에는 붙지 않는다", () => {
+  assert.match(route("coding").briefPrefix, /테스트·타입 검사·빌드[\s\S]*검증: 통과/);
+  assert.match(route("coding").nextSteps.join(), /authorModels에 "claude\/claude-opus-5-6"/);
+  assert.match(route("blender-3d").briefPrefix, /이미지를 직접 열어/);
+  assert.match(route("search").briefPrefix, /출처 URL/);
+  assert.doesNotMatch(route("git").briefPrefix, /검증:/);
+});
+
+test("27. v3 설정은 사용자가 고친 순위를 보존하면서 도구·검증 기본값만 채운다", () => {
+  const candidates = [DEFAULT_CATEGORIES[0].candidates[0]];
+  const legacy = (id) => ({ id, label: id, candidates });
+  const v3 = { ...baseSettings(), categories: [legacy("blender-3d"), legacy("custom-x")] };
+  const [blender, custom] = migrateOrchestratorSettings(v3, 3).categories;
+  assert.deepEqual(blender.candidates, candidates);
+  assert.deepEqual(blender.toolServers, ["blender"]);
+  assert.equal(blender.verification, "visual");
+  assert.deepEqual([custom.toolServers, custom.verification], [[], "none"]);
+
+  // v4에서 사용자가 끈 값은 되살리지 않습니다.
+  const v4 = { ...v3, categories: [{ ...blender, toolServers: [], verification: "none" }] };
+  assert.deepEqual(migrateOrchestratorSettings(v4, 4).categories[0].toolServers, []);
+});
+
+test("28. 하네스 설정을 읽어 도구 등록부를 만들고, 빈 파일·깨진 파일·꺼진 서버를 견딘다", async () => {
+  const write = (name, text) => {
+    const file = path.join(tmpDir, name);
+    fs.writeFileSync(file, text);
+    return file;
+  };
+  const registry = await loadToolServerRegistry([
+    { provider: "claude", file: write("claude.json", JSON.stringify({ mcpServers: { blender: BLENDER, off: { command: "x", disabled: true } } })) },
+    { provider: "antigravity", file: write("agy.json", JSON.stringify({ mcpServers: { blender: { command: "other" }, docs: { serverUrl: "https://example.com/mcp" } } })) },
+    { provider: "empty", file: write("empty.json", "") },
+    { provider: "broken", file: write("broken.json", "{") },
+    { provider: "none", file: path.join(tmpDir, "missing.json") },
+  ]);
+  assert.deepEqual([...registry.keys()], ["blender", "docs"]);
+  assert.deepEqual(registry.get("blender").owners, ["claude", "antigravity"]);
+  assert.equal(registry.get("blender").config.command, "blender-mcp");
+  assert.equal(registry.get("docs").config.type, "http");
+
+  const pick = (provider, supported) =>
+    selectToolServers({ names: ["blender"], provider, supported, registry: blenderRegistry(), existing: {} });
+  assert.deepEqual(pick("codex", true), { attach: { blender: BLENDER }, missing: [] });
+  assert.deepEqual(pick("claude", true), { attach: {}, missing: [] });
+  assert.deepEqual(pick("codex", false), { attach: {}, missing: ["blender"] });
+});
+
+test("29. 워커 세션에 도구를 붙이고, retryOf와 작성자 추적이 다음 배정에 반영된다", async () => {
+  const home = path.join(tmpDir, "home");
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, ".claude.json"), JSON.stringify({ mcpServers: { blender: BLENDER } }));
+  const savedEnv = { ...process.env };
+  Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: "" });
+
+  const hooks = new Map();
+  const rpcs = new Map();
+  const cleanup = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", revision: "r", values: baseSettings() }),
+      subscribe: () => () => {},
+    }),
+    handle: (contract, handler) => rpcs.set(contract.name, handler),
+    addHook: (name, handler) => hooks.set(name, handler),
+  });
+  const paseo = {
+    providers: {
+      snapshot: async () => ({ entries: FULL_HOST_PROVIDERS }),
+      listUsage: async () => ({ fetchedAt: "2026-12-30T03:00:00Z", providers: [] }),
+    },
+    agents: {
+      list: async () => ({ entries: [], pageInfo: { hasMore: false } }),
+      ref: () => ({
+        refresh: async () => ({ agent: { provider: "claude", model: "claude-opus-5-6", labels: {} } }),
+      }),
+    },
+  };
+  const open = (overrides) =>
+    hooks.get("agent.open.before")(
+      {
+        request: {
+          purpose: "interactive",
+          reason: "create",
+          agentId: "ag",
+          workspaceId: "wks_test",
+          provider: "codex",
+          background: false,
+          labels: {},
+          capabilities: { tools: true, appendSystemPrompt: true, mcpServers: true },
+          tools: [],
+          mcpServers: {},
+          ...overrides,
+        },
+      },
+      { paseo },
+    );
+
+  try {
+    const worker = { labels: { "orchestra.role": "worker", "orchestra.tools": "blender" } };
+    const attached = await open({ ...worker, agentId: "w1", mcpServers: { keep: BLENDER } });
+    assert.deepEqual(attached.mcpServers, { keep: BLENDER, blender: BLENDER });
+    assert.deepEqual((await open({ ...worker, agentId: "w2", provider: "claude" })).mcpServers, {});
+    const unsupported = await open({
+      ...worker,
+      agentId: "w3",
+      capabilities: { tools: true, appendSystemPrompt: true, mcpServers: false },
+    });
+    assert.deepEqual(unsupported.mcpServers, {});
+    assert.match(unsupported.appendSystemPrompt.join(), /blender.*붙이지 못했습니다/);
+
+    const catalog = await rpcs.get("orchestrator.catalog")({}, { paseo });
+    assert.deepEqual(catalog.toolServers, [{ name: "blender", owners: ["claude"] }]);
+    assert.doesNotMatch(JSON.stringify(catalog), /secret/);
+
+    const tool = (await open({ agentId: "main" })).tools.find(
+      (t) => t.name === "resolve_orchestrator_route",
+    );
+    const call = async (input, id = "main") =>
+      tool.execute(
+        { taskSummary: "테스트", ...input },
+        { agent: { id, provider: "claude", workspaceId: "wks_test" }, paseo },
+      );
+    const provider = (result) => result.structuredContent.createAgentArgs.provider;
+
+    const first = await call({ category: "coding" });
+    const second = await call({ category: "coding", retryOf: first.structuredContent.routeId });
+    const third = await call({ category: "coding", retryOf: second.structuredContent.routeId });
+    assert.deepEqual([first, second, third].map(provider), [
+      "claude/claude-opus-5-6",
+      "antigravity/gemini-4-neon",
+      "antigravity/claude-sonnet-5-5",
+    ]);
+    const exhausted = await call({ category: "coding", retryOf: third.structuredContent.routeId });
+    assert.equal(exhausted.structuredContent.code, "all_candidates_unavailable");
+
+    const foreign = await call({ category: "coding", retryOf: first.structuredContent.routeId }, "other");
+    assert.equal(foreign.isError, true);
+
+    // Claude와 Gemini가 모두 작성에 참여했으면 어느 쪽도 독립 검수자가 아니므로 경고합니다.
+    const review = await call({ category: "code-review" });
+    assert.match(review.text, /독립된 검수로 보기 어렵습니다/);
+    const solo = await call({ category: "code-review" }, "solo");
+    assert.equal(provider(solo), "antigravity/gemini-4-neon");
+  } finally {
+    cleanup();
+    process.env = savedEnv;
   }
 });

@@ -31,6 +31,7 @@ import {
   type OrchestratorCandidate,
   type OrchestratorCategory,
   type OrchestratorSettingsValues,
+  type VerificationKind,
 } from "../shared/orchestrator";
 
 const THRESHOLD_OPTIONS = [
@@ -46,6 +47,13 @@ const STRATEGY_OPTIONS: Array<{ label: string; value: AutoRankStrategy }> = [
   { label: "균형 추천 (작업별 최적화 + 지갑 분산)", value: "balanced" },
   { label: "최고 성능 우선 (플래그십 중심)", value: "quality" },
   { label: "속도·한도 절약 우선 (고속 모델 중심)", value: "economy" },
+];
+
+const VERIFICATION_OPTIONS: Array<{ label: string; value: VerificationKind }> = [
+  { label: "확인 안 함", value: "none" },
+  { label: "테스트·타입 검사·빌드 실행", value: "code" },
+  { label: "렌더링·캡처 후 이미지 확인", value: "visual" },
+  { label: "출처 URL 교차 확인", value: "sources" },
 ];
 
 const MAX_CANDIDATES_OPTIONS = [
@@ -605,6 +613,9 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
       aliases: [trimmedLabel],
       requiresLocalGpu: newCategoryGpu,
       maxConcurrent: newCategoryGpu ? 1 : null,
+      toolServers: [],
+      verification: "none",
+      crossVendorReview: false,
       candidates: initialCandidates,
     };
     const ok = await saveNext(
@@ -640,6 +651,8 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
     );
     const singlePoolWarning = category.candidates.length >= 2 && distinctPools.size === 1;
     const isConfirmingDelete = confirmDeleteId === category.id;
+    const registeredTools = catalog?.toolServers.map((tool) => tool.name) ?? [];
+    const toolNames = [...new Set([...registeredTools, ...category.toolServers])];
 
     return (
       <View key={category.id}>
@@ -671,6 +684,47 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
                 }))
               }
             />
+
+            <SettingsSelect
+              label="완료 전 결과 확인"
+              hint="작업자가 확인 결과와 근거를 보고하고, 통과하지 못하면 다음 순위로 넘깁니다."
+              value={category.verification}
+              options={VERIFICATION_OPTIONS}
+              disabled={settings.saving}
+              onValueChange={(next) =>
+                updateCategory(category.id, (cat) => ({ ...cat, verification: next }))
+              }
+            />
+            <SettingsSwitch
+              label="작성자와 다른 회사 모델 우선"
+              hint="검수 작업에 켜면, 결과물을 만든 모델과 다른 회사의 모델을 먼저 배정합니다."
+              value={category.crossVendorReview}
+              disabled={settings.saving}
+              onValueChange={(next) =>
+                updateCategory(category.id, (cat) => ({ ...cat, crossVendorReview: next }))
+              }
+            />
+            {toolNames.map((name) => (
+              <SettingsSwitch
+                key={name}
+                label={`전용 도구: ${name}`}
+                hint={
+                  !catalog || registeredTools.includes(name)
+                    ? "켜면 이 작업을 맡은 모델에 도구를 자동으로 붙입니다."
+                    : "이 PC에 등록되지 않은 도구라 붙일 수 없습니다."
+                }
+                value={category.toolServers.includes(name)}
+                disabled={settings.saving}
+                onValueChange={(next) =>
+                  updateCategory(category.id, (cat) => ({
+                    ...cat,
+                    toolServers: next
+                      ? [...cat.toolServers, name]
+                      : cat.toolServers.filter((tool) => tool !== name),
+                  }))
+                }
+              />
+            ))}
 
             {singlePoolWarning ? (
               <View style={styles.warningBanner}>

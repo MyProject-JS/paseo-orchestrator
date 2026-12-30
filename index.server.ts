@@ -24,9 +24,12 @@ import {
 import { recommendCategoryRankings } from "./shared/auto-rank";
 import {
   matchCategory,
+  parseToolServersLabel,
   resolveCandidateForCategory,
+  TOOL_SERVERS_LABEL,
   type ProviderAvailabilityMap,
 } from "./server/resolve";
+import { loadToolServerRegistry, selectToolServers } from "./server/tool-servers";
 
 /** 하위 작업자의 추가 자식 에이전트 생성을 하드 차단할 때 사용하는 전용 에러. */
 class WorkerRecursionBlockedError extends Error {
@@ -260,11 +263,42 @@ export default function contribute(server: PluginServerContext) {
     string,
     { callerAgentId: string; categoryId: string; requiresLocalGpu: boolean; expiresAt: number }
   >();
-  // 부모 타임라인 배지 보강용 최근 배정 기록(최대 200건)
+  // 세션을 열 때 MCP 연결을 지원하지 않는다고 확인된 프로바이더
+  const toolUnsupportedProviders = new Set<string>();
+  // 타임라인 배지, 재시도, 작성자 추적에 쓰는 최근 배정 기록(최대 200건)
   const recentRoutes = new Map<
     string,
-    { categoryLabel: string; rank: number; fallbackReason?: string; providerModel: string }
+    {
+      callerAgentId: string;
+      categoryLabel: string;
+      producesCode: boolean;
+      rank: number;
+      fallbackReason?: string;
+      providerModel: string;
+      excludedCandidates: string[];
+      authorModels?: string[];
+    }
   >();
+
+  // 작성자를 알려 주지 않으면 호출한 모델과, 그 모델이 코드 작업을 맡긴 워커를 작성자로 봅니다.
+  const inferAuthorModels = async (
+    agent: AgentToolContext["agent"],
+    paseo: AgentToolContext["paseo"],
+  ): Promise<string[]> => {
+    let callerModel = agent.provider;
+    try {
+      const snapshot = (await paseo.agents.ref(agent.id).refresh())?.agent;
+      if (snapshot?.model) {
+        callerModel = `${snapshot.provider}/${snapshot.model}`;
+      }
+    } catch (error) {
+      console.error("[paseo-orchestrator] 호출 모델 조회 실패:", error);
+    }
+    const workerModels = [...recentRoutes.values()]
+      .filter((route) => route.callerAgentId === agent.id && route.producesCode)
+      .map((route) => route.providerModel);
+    return [...new Set([callerModel, ...workerModels])];
+  };
 
   // 만료된 예약을 정리하는 내부 도우미
   const pruneExpiredReservations = (nowMs: number) => {
@@ -303,7 +337,10 @@ export default function contribute(server: PluginServerContext) {
 
   // 설정 화면 및 팝오버용 프로바이더·모델·쿼터 지갑 카탈로그 RPC
   server.handle(catalogRpc, async (_input, { paseo }) => {
-    const { entries, quotaSummaries, fetchedAt } = await readProvidersAndUsage(paseo);
+    const [{ entries, quotaSummaries, fetchedAt }, toolRegistry] = await Promise.all([
+      readProvidersAndUsage(paseo),
+      loadToolServerRegistry(),
+    ]);
 
     const providers = entries.map((entry) => ({
       provider: entry.provider,
@@ -337,7 +374,8 @@ export default function contribute(server: PluginServerContext) {
       })),
     );
 
-    return { providers, models, quotaPools: quotaSummaries, fetchedAt };
+    const toolServers = [...toolRegistry].map(([name, { owners }]) => ({ name, owners }));
+    return { providers, models, quotaPools: quotaSummaries, toolServers, fetchedAt };
   });
 
   // 현재 Paseo 프로바이더·모델 목록을 읽어 작업 카테고리별 최적 모델 순위를 자동 계산하는 RPC
@@ -427,6 +465,16 @@ export default function contribute(server: PluginServerContext) {
         .array(z.string())
         .optional()
         .describe("실행 중 한도가 소진돼 제외할 쿼터 풀 목록 (예: gemini, antigravity-3p, claude)"),
+      retryOf: z
+        .string()
+        .optional()
+        .describe("실패했거나 검증을 통과하지 못한 이전 배정의 routeId. 이미 시도한 모델을 자동으로 제외합니다."),
+      authorModels: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "검수 작업일 때, 검수할 결과물을 만든 provider/model 목록(예: antigravity/gemini-4-neon). 작성자와 다른 회사 모델을 먼저 배정합니다. 비우면 호출한 모델과 최근 코드 작업을 맡긴 워커를 작성자로 봅니다.",
+        ),
     }),
     async execute(input, { agent, paseo }) {
       const currentSettings = await settings.read();
@@ -462,8 +510,8 @@ export default function contribute(server: PluginServerContext) {
       }
 
       // 3. 프로바이더 상태 및 캐시된 사용량 조회
-      const { providerMap, providerSnapshotFailed, quotaSummaries } =
-        await readProvidersAndUsage(paseo);
+      const [{ providerMap, providerSnapshotFailed, quotaSummaries }, toolRegistry] =
+        await Promise.all([readProvidersAndUsage(paseo), loadToolServerRegistry()]);
 
       // 4. 확정 카테고리와 호스트 전체 GPU 워커 + 예약 건수 집계
       const nowMs = Date.now();
@@ -476,8 +524,21 @@ export default function contribute(server: PluginServerContext) {
           : input.category.trim().toLowerCase();
 
       // 직전 create_agent가 실패해 같은 에이전트가 재시도하는 경우 본인 이전 예약만 먼저 해제합니다.
+      const previousRoute = input.retryOf ? recentRoutes.get(input.retryOf) : undefined;
+      if (input.retryOf && previousRoute?.callerAgentId !== agent.id) {
+        return {
+          isError: true,
+          text: `이전 배정 기록(${input.retryOf})을 찾지 못했습니다. retryOf를 빼고 excludeCandidates에 이미 시도한 provider/model을 넣어 다시 호출하세요.`,
+        };
+      }
+      const excludeCandidates = [
+        ...(input.excludeCandidates ?? []),
+        ...(previousRoute
+          ? [...previousRoute.excludedCandidates, previousRoute.providerModel]
+          : []),
+      ];
       const isRetryCall =
-        (input.excludeCandidates && input.excludeCandidates.length > 0) ||
+        excludeCandidates.length > 0 ||
         (input.failedQuotaPools && input.failedQuotaPools.length > 0);
       if (isRetryCall) {
         for (const [existingRouteId, resv] of pendingReservations.entries()) {
@@ -544,6 +605,15 @@ export default function contribute(server: PluginServerContext) {
         }
       }
 
+      const needsAuthors =
+        (matched.kind === "exact" || matched.kind === "single") &&
+        matched.category.crossVendorReview;
+      const authorModels = needsAuthors
+        ? input.authorModels?.length
+          ? input.authorModels
+          : (previousRoute?.authorModels ?? (await inferAuthorModels(agent, paseo)))
+        : undefined;
+
       const routeId = `rt_${randomUUID().slice(0, 8)}`;
       const result = resolveCandidateForCategory({
         settings: values,
@@ -558,8 +628,11 @@ export default function contribute(server: PluginServerContext) {
         totalActiveGpuWorkerCount,
         agentListFailed,
         inputFiles: input.inputFiles,
-        excludeCandidates: input.excludeCandidates,
+        excludeCandidates,
         failedQuotaPools: input.failedQuotaPools,
+        authorModels,
+        toolRegistry,
+        toolUnsupportedProviders,
         routeId,
         nowMs,
       });
@@ -602,10 +675,14 @@ export default function contribute(server: PluginServerContext) {
         }
       }
       recentRoutes.set(routeId, {
+        callerAgentId: agent.id,
         categoryLabel: result.category.label,
+        producesCode: result.category.verification === "code",
         rank: result.rank,
         fallbackReason: result.fallbackReason,
         providerModel: result.createAgentArgs.provider,
+        excludedCandidates: excludeCandidates,
+        authorModels,
       });
 
       const lines = [
@@ -619,7 +696,7 @@ export default function contribute(server: PluginServerContext) {
       }
       lines.push(
         "",
-        "내장 create_agent 호출 안내: 아래 createAgentArgs의 필드를 그대로 전달하고, 필수 필드인 title(60자 이내)과 initialPrompt(맨 앞에 아래 briefPrefix를 그대로 붙인 뒤 작업 내용 작성)를 함께 넣어 호출하세요.",
+        ...result.nextSteps,
         "",
         "createAgentArgs:",
         JSON.stringify(result.createAgentArgs, null, 2),
@@ -830,16 +907,44 @@ export default function contribute(server: PluginServerContext) {
       // 자기 자신이 워커이거나 부모가 워커인 경우 배정 도구를 절대 붙이지 않습니다.
       if (isWorkerLabel || parentIsWorker) {
         knownWorkerIds.add(request.agentId);
-        if (!request.background && request.capabilities.appendSystemPrompt) {
-          return {
-            ...request,
-            appendSystemPrompt: [
-              ...(request.appendSystemPrompt ?? []),
-              "[ORCHESTRA_WORKER] 하위 작업자 세션입니다. 다른 에이전트를 생성하거나 호출하지 말고 맡은 작업만 수행한 뒤 마지막 답변에 결과를 작성하세요.",
-            ],
-          };
+        const toolNames = isWorkerLabel
+          ? parseToolServersLabel(request.labels[TOOL_SERVERS_LABEL])
+          : [];
+        const existingServers = request.mcpServers ?? {};
+        const supportsTools = request.capabilities.mcpServers === true;
+        if (toolNames.length > 0) {
+          if (supportsTools) {
+            toolUnsupportedProviders.delete(request.provider);
+          } else {
+            toolUnsupportedProviders.add(request.provider);
+          }
         }
-        return undefined;
+        const { attach, missing } = selectToolServers({
+          names: toolNames,
+          provider: request.provider,
+          supported: supportsTools,
+          registry: toolNames.length > 0 ? await loadToolServerRegistry() : new Map(),
+          existing: existingServers,
+        });
+        const workerPrompt =
+          !request.background && request.capabilities.appendSystemPrompt
+            ? [
+                "[ORCHESTRA_WORKER] 하위 작업자 세션입니다. 다른 에이전트를 생성하거나 호출하지 말고 맡은 작업만 수행한 뒤 마지막 답변에 결과를 작성하세요.",
+                ...(missing.length > 0
+                  ? [
+                      `[ORCHESTRA_WORKER] 전용 도구 서버(${missing.join(", ")})를 이 세션에 붙이지 못했습니다. 그 도구가 꼭 필요한 작업이면 대신할 방법을 만들지 말고 실패로 보고하세요.`,
+                    ]
+                  : []),
+              ]
+            : [];
+        if (workerPrompt.length === 0 && Object.keys(attach).length === 0) {
+          return undefined;
+        }
+        return {
+          ...request,
+          mcpServers: { ...existingServers, ...attach },
+          appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...workerPrompt],
+        };
       }
 
       // 백그라운드 헬퍼는 오케스트레이터 도구 주입 대상에서 제외합니다.

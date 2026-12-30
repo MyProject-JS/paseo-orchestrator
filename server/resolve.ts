@@ -7,7 +7,10 @@ import {
   type QuotaPoolSummary,
   type ResolvedQuotaPool,
   type SdkProviderStatus,
+  type VerificationKind,
 } from "../shared/orchestrator";
+import { inferVendor } from "../shared/auto-rank";
+import type { ToolServerRegistry } from "./tool-servers";
 
 /** 라우팅 판정에 필요한 프로바이더 가용성 정보(SDK 실제 타입 사용). */
 export interface ProviderAvailabilityMap {
@@ -42,6 +45,11 @@ export interface ResolveRouteInput {
   inputFiles?: readonly string[];
   excludeCandidates?: readonly string[];
   failedQuotaPools?: readonly string[];
+  // 검수할 결과물을 만든 provider/model 목록(crossVendorReview 카테고리에서만 사용)
+  authorModels?: readonly string[];
+  toolRegistry?: ToolServerRegistry;
+  // 세션을 열 때 MCP 연결을 지원하지 않는다고 확인된 프로바이더
+  toolUnsupportedProviders?: ReadonlySet<string>;
   routeId: string;
   nowMs?: number;
 }
@@ -133,6 +141,20 @@ export function matchCategory(
   return { kind: "none" };
 }
 
+const VERIFICATION_STEPS: Record<Exclude<VerificationKind, "none">, string> = {
+  code: "변경한 부분에 맞는 테스트·타입 검사·빌드를 실제로 실행하고, 실행한 명령과 결과를 근거로 적으세요.",
+  visual:
+    "결과물을 렌더링하거나 캡처한 뒤 이미지를 직접 열어 잘림·겹침·비율·누락을 확인하고, 확인한 이미지 경로를 근거로 적으세요. 3D는 서로 다른 각도에서 두 장 이상 확인하세요.",
+  sources:
+    "핵심 주장마다 직접 열어 본 출처 URL을 적고, 중요한 내용은 서로 독립된 출처 두 곳 이상으로 확인하세요. 확인하지 못한 내용은 미확인으로 표시하세요.",
+};
+
+/** "provider/model" 표기에서 모델을 만든 회사를 구합니다. */
+function vendorOf(providerModel: string): string {
+  const [provider = "", ...model] = providerModel.trim().split("/");
+  return inferVendor(provider, model.join("/") || provider);
+}
+
 /**
  * 워커 에이전트의 첫 지시문 맨 앞에 붙일 공통 안전 프리픽스를 생성합니다.
  * 반드시 첫 줄이 "[ORCHESTRA_WORKER]"로 시작해야 전역 규칙 예외 판정이 정확합니다.
@@ -171,6 +193,18 @@ export function buildWorkerBriefPrefix(
   if (category.id === "file-ops") {
     lines.push(
       "- 파일 정리 원칙: 지우기와 덮어쓰기는 지시문에 적힌 파일만 하세요. 대상이 애매하면 건드리지 말고 목록으로 보고하세요.",
+    );
+  }
+
+  if (category.toolServers.length > 0) {
+    lines.push(
+      `- 전용 도구: ${category.toolServers.join(", ")} MCP 서버를 사용하는 작업입니다. 시작할 때 도구가 응답하는지 확인하고, 응답하지 않으면 다른 방법으로 대신하지 말고 원인을 보고하세요.`,
+    );
+  }
+  if (category.verification !== "none") {
+    lines.push(
+      `- 결과 확인: ${VERIFICATION_STEPS[category.verification]} 문제가 있으면 고친 뒤 다시 확인하되, 두 번 고쳐도 해결되지 않으면 실패로 보고하세요.`,
+      "- 마지막 줄 형식: \"검증: 통과 | 실패 | 미실시 — 근거\" 중 하나로 끝내세요. 확인하지 않은 것을 통과로 적지 마세요.",
     );
   }
 
@@ -294,12 +328,53 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
     candidate: OrchestratorCandidate;
     pool: ResolvedQuotaPool;
     reason: string;
+    sameVendor: boolean;
   } | null = null;
 
-  for (let index = 0; index < category.candidates.length; index += 1) {
-    const candidate = category.candidates[index]!;
-    const rank = index + 1;
-    const providerModel = `${candidate.provider}/${candidate.model}`;
+  const authorVendors = new Set(
+    category.crossVendorReview ? (input.authorModels ?? []).map(vendorOf) : [],
+  );
+  const rankedCandidates = category.candidates.map((candidate, index) => ({
+    candidate,
+    rank: index + 1,
+    providerModel: `${candidate.provider}/${candidate.model}`,
+    sameVendor: authorVendors.has(inferVendor(candidate.provider, candidate.model)),
+  }));
+  // 작성자와 같은 회사 모델은 빼지 않고 맨 뒤로 보내, 다른 후보가 없을 때만 씁니다.
+  const orderedCandidates = [
+    ...rankedCandidates.filter((item) => !item.sameVendor),
+    ...rankedCandidates.filter((item) => item.sameVendor),
+  ];
+  const sameVendorSkips = (selected: { rank: number; sameVendor: boolean }) =>
+    selected.sameVendor
+      ? []
+      : rankedCandidates
+          .filter((item) => item.sameVendor && item.rank < selected.rank)
+          .map(({ rank, providerModel }) => ({
+            rank,
+            providerModel,
+            reason: "작성자와 같은 회사 모델이라 뒤로 미룸",
+          }));
+  const registry = input.toolRegistry;
+  const commonWarnings: string[] = [];
+  if (input.providerSnapshotFailed) {
+    commonWarnings.push(
+      "프로바이더 상태 스냅샷 조회 실패 — 가용성 미확인 상태로 후보를 선택했습니다.",
+    );
+  }
+  const unregisteredTools = registry
+    ? category.toolServers.filter((name) => !registry.has(name))
+    : [];
+  if (unregisteredTools.length > 0) {
+    commonWarnings.push(
+      `이 호스트에 등록되지 않은 도구 서버(${unregisteredTools.join(", ")})는 붙이지 못합니다.`,
+    );
+  }
+  const SAME_VENDOR_WARNING =
+    "다른 회사 모델을 쓸 수 없어 작성자와 같은 회사 모델이 검수합니다. 독립된 검수로 보기 어렵습니다.";
+
+  for (const item of orderedCandidates) {
+    const { candidate, rank, providerModel, sameVendor } = item;
     const pool = inferQuotaPool(candidate.provider, candidate.model, candidate.quotaPool);
 
     if (excludedSet.has(providerModel.toLowerCase())) {
@@ -347,6 +422,21 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
       }
     }
 
+    const unattachableTools = input.toolUnsupportedProviders?.has(candidate.provider)
+      ? category.toolServers.filter((name) => {
+          const entry = registry?.get(name);
+          return entry && !entry.owners.includes(candidate.provider);
+        })
+      : [];
+    if (unattachableTools.length > 0) {
+      skipped.push({
+        rank,
+        providerModel,
+        reason: `필요한 도구(${unattachableTools.join(", ")})를 붙일 수 없음`,
+      });
+      continue;
+    }
+
     // 캐시된 쿼터 한도 검사(usage 리포트 상태값은 "available"이 맞습니다)
     const quota = quotaByPool.get(pool);
     if (quota && quota.status === "available") {
@@ -387,22 +477,23 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
             : `Fable 주간 잔여 ${active.fableWeekly?.toFixed(1)}% < 임계치 ${input.settings.minWeeklyRemainingPct}%`;
         skipped.push({ rank, providerModel, reason: reasonText });
         if (!thresholdFallback) {
-          thresholdFallback = { rank, candidate, pool, reason: reasonText };
+          thresholdFallback = { rank, candidate, pool, reason: reasonText, sameVendor };
         }
         continue;
       }
     }
 
-    const warnings: string[] = [];
-    if (input.providerSnapshotFailed) {
-      warnings.push("프로바이더 상태 스냅샷 조회 실패 — 가용성 미확인 상태로 후보를 선택했습니다.");
+    const warnings = [...commonWarnings];
+    if (sameVendor) {
+      warnings.push(SAME_VENDOR_WARNING);
     }
     if ((pool === "gemini" || pool === "antigravity-3p") && (!quota || quota.status !== "available")) {
       warnings.push("Antigravity 쿼터 캐시 없음(수동 새로고침 정책상 자동 갱신하지 않음).");
     }
+    const passedOver = [...sameVendorSkips(item), ...skipped];
     const fallbackReason =
-      skipped.length > 0
-        ? skipped.map((s) => `${s.rank}순위(${s.providerModel}): ${s.reason}`).join(" / ")
+      passedOver.length > 0
+        ? passedOver.map((s) => `${s.rank}순위(${s.providerModel}): ${s.reason}`).join(" / ")
         : undefined;
 
     return buildSuccessResult({
@@ -413,7 +504,7 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
       pool,
       workspaceId: input.workspaceId,
       inputFiles: input.inputFiles,
-      skipped,
+      skipped: passedOver,
       fallbackReason,
       warnings,
     });
@@ -422,10 +513,11 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
   // 모든 후보가 임계치 미만이지만 > 0%인 백업 후보가 있으면 경고와 함께 선택
   if (thresholdFallback) {
     const warnings = [
+      ...commonWarnings,
       "설정된 최소 잔여 임계치 미만인 상태에서 실행합니다. 한도 초과 시 다음 후보로 재호출하세요.",
     ];
-    if (input.providerSnapshotFailed) {
-      warnings.push("프로바이더 상태 스냅샷 조회 실패 — 가용성 미확인 상태로 후보를 선택했습니다.");
+    if (thresholdFallback.sameVendor) {
+      warnings.push(SAME_VENDOR_WARNING);
     }
     const otherSkipped = skipped.filter((entry) => entry.rank !== thresholdFallback.rank);
     return buildSuccessResult({
@@ -448,6 +540,35 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
     message: `"${category.label}" 카테고리의 모든 후보가 현재 사용 불가 또는 한도 소진 상태입니다.`,
     skipped,
   };
+}
+
+function buildNextSteps(
+  category: OrchestratorCategory,
+  routeId: string,
+  providerModel: string,
+): string[] {
+  const steps = [
+    "create_agent 호출 시 createAgentArgs의 필드를 그대로 전달하고, 필수 필드인 title(60자 이내)과 initialPrompt(맨 첫 줄에 briefPrefix를 그대로 붙인 뒤 작업 지시 작성)를 함께 넣으세요.",
+    `워커 완료(finished) 알림이 오더라도 응답이 비어 있거나 'agent executor error' 같은 오류 문구뿐이면 실패입니다. 실패하면 retryOf에 "${routeId}"를 넣어 resolve_orchestrator_route를 다시 호출해 다음 순위로 재시도하세요. 'AI credits balance is too low'나 usage limit 같은 한도 소진이면 failedQuotaPools에 이 응답의 quotaPool 값도 함께 넣으세요.`,
+  ];
+  if (category.verification !== "none") {
+    steps.push(
+      `워커 답변의 마지막 "검증:" 줄과 근거를 확인하세요. 실패·미실시이거나 근거가 없으면 완료로 처리하지 말고, 남은 문제와 이미 바뀐 파일을 지시문에 적어 retryOf "${routeId}"로 다음 순위에 넘기세요. 전용 도구나 프로그램이 꺼져 있는 문제라면 모델을 바꾸지 말고 사용자에게 알리세요.`,
+    );
+  }
+  if (category.verification === "code") {
+    steps.push(
+      `이 결과를 검수에 맡길 때는 authorModels에 "${providerModel}"을 넣어 다른 회사 모델이 배정되게 하세요.`,
+    );
+  }
+  return steps.map((step, index) => `${index + 1}. ${step}`);
+}
+
+/** 워커 세션을 열 때 붙일 도구 서버 이름을 전달하는 라벨. */
+export const TOOL_SERVERS_LABEL = "orchestra.tools";
+
+export function parseToolServersLabel(value = ""): string[] {
+  return value.split(",").map((name) => name.trim()).filter(Boolean);
 }
 
 function buildSuccessResult(params: {
@@ -478,6 +599,9 @@ function buildSuccessResult(params: {
     "orchestra.rank": String(params.rank),
     "orchestra.route": params.routeId,
   };
+  if (params.category.toolServers.length > 0) {
+    labels[TOOL_SERVERS_LABEL] = params.category.toolServers.join(",");
+  }
   if (params.fallbackReason) {
     labels["orchestra.fallback"] = params.fallbackReason.slice(0, 180);
   }
@@ -503,9 +627,6 @@ function buildSuccessResult(params: {
     skipped: params.skipped,
     createAgentArgs,
     briefPrefix: buildWorkerBriefPrefix(params.category, params.rank, params.inputFiles),
-    nextSteps: [
-      "1. create_agent 호출 시 createAgentArgs의 필드를 그대로 전달하고, 필수 필드인 title(60자 이내)과 initialPrompt(맨 첫 줄에 briefPrefix를 그대로 붙인 뒤 작업 지시 작성)를 함께 넣으세요.",
-      "2. 워커 완료(finished) 알림이 오더라도 응답이 비어 있거나 오류 문구뿐이면 실패입니다. 'agent executor error' 같은 실행 오류면 excludeCandidates에 그 모델을, 'AI credits balance is too low'나 usage limit 같은 한도 소진이면 failedQuotaPools에 이 응답의 quotaPool 값을 넣어 resolve_orchestrator_route를 다시 호출해 다음 순위로 재시도하세요.",
-    ],
+    nextSteps: buildNextSteps(params.category, params.routeId, createAgentArgs.provider),
   };
 }

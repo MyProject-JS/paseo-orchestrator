@@ -312,7 +312,7 @@ function clampScore(value: number): number {
   return Math.max(10, Math.min(100, Math.round(value * 10) / 10));
 }
 
-function inferVendor(provider: string, modelId: string): string {
+export function inferVendor(provider: string, modelId: string): string {
   const id = modelId.toLowerCase();
   if (id.includes("claude") || provider.toLowerCase() === "claude") {
     return "anthropic";

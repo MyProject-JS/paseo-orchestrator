@@ -34,6 +34,10 @@ export const candidateSchema = z.object({
 });
 export type OrchestratorCandidate = z.infer<typeof candidateSchema>;
 
+/** 워커가 완료 전에 결과를 스스로 확인하는 방식. */
+export const verificationSchema = z.enum(["none", "code", "visual", "sources"]);
+export type VerificationKind = z.infer<typeof verificationSchema>;
+
 /** 작업 카테고리 및 우선순위 후보 목록 스키마. */
 export const categorySchema = z.object({
   id: z.string().min(1),
@@ -47,6 +51,11 @@ export const categorySchema = z.object({
   requiresLocalGpu: z.boolean().default(false),
   // 호스트 전체 동시 실행 허용 워커 수(null이면 제한 없음)
   maxConcurrent: z.number().int().min(1).max(10).nullable().default(null),
+  // 워커 세션에 붙일 MCP 서버 이름(실행 정보는 호스트의 하네스 설정에서 읽음)
+  toolServers: z.array(z.string().min(1)).default([]),
+  verification: verificationSchema.default("none"),
+  // 결과물을 만든 모델과 다른 회사 모델을 먼저 배정할지 여부
+  crossVendorReview: z.boolean().default(false),
   candidates: z.array(candidateSchema).default([]),
 });
 export type OrchestratorCategory = z.infer<typeof categorySchema>;
@@ -120,6 +129,9 @@ const preset = (input: {
   description: string;
   aliases: string[];
   gpu?: boolean;
+  tools?: string[];
+  verify?: VerificationKind;
+  crossVendor?: boolean;
   candidates: OrchestratorCandidate[];
 }): OrchestratorCategory => ({
   id: input.id,
@@ -129,6 +141,9 @@ const preset = (input: {
   aliases: input.aliases,
   requiresLocalGpu: input.gpu ?? false,
   maxConcurrent: input.gpu ? 1 : null,
+  toolServers: input.tools ?? [],
+  verification: input.verify ?? "none",
+  crossVendorReview: input.crossVendor ?? false,
   candidates: input.candidates,
 });
 
@@ -188,6 +203,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "간단한 수정",
     description: "오타, 설정값, 문구, 한두 줄짜리 코드 고치기",
     aliases: ["간단 수정", "오타 수정", "설정 변경", "문구 수정", "한 줄 수정", "typo", "small fix", "config"],
+    verify: "code",
     candidates: [claude("claude-sonnet-5-6", "medium"), gemini("gemini-helium", "high"), sonnet55("medium")],
   }),
   preset({
@@ -222,6 +238,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "문서·발표자료",
     description: "보고서, PPT, PDF, 워드, HTML 문서 만들기",
     aliases: ["문서", "문서 작성", "보고서", "발표자료", "포트폴리오", "PPT", "PDF", "워드", "슬라이드", "docs", "slides", "report"],
+    verify: "visual",
     candidates: [claude("claude-sonnet-5-6", "high"), sonnet55("high"), gemini("gemini-4-carbon", "high")],
   }),
   preset({
@@ -240,6 +257,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "웹 검색",
     description: "사실 확인, 사용법·최신 소식 빠르게 찾기",
     aliases: ["검색", "인터넷 검색", "자료 검색", "사실 확인", "web search", "web-search", "websearch"],
+    verify: "sources",
     candidates: [gemini("gemini-4-neon", "high"), claude("claude-sonnet-5-6", "medium"), sonnet55("medium")],
   }),
   preset({
@@ -248,6 +266,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "심층 조사",
     description: "여러 출처를 비교하는 기술·도구 조사, 보고서용 자료 모으기",
     aliases: ["조사", "리서치", "자료 조사", "비교 조사", "논문 조사", "deep research", "deep-research"],
+    verify: "sources",
     candidates: [gemini("gemini-4-neon", "xhigh"), claude("claude-opus-5-6", "high"), sonnet55("high")],
   }),
   preset({
@@ -274,6 +293,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "기능 구현",
     description: "새 기능 만들기, 여러 파일 고치기, 리팩터링, 테스트 작성",
     aliases: ["코딩", "코드", "구현", "개발", "코드 구현", "코드 작성", "코드 수정", "리팩터링", "테스트 작성", "code", "dev", "implement", "refactor"],
+    verify: "code",
     candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "high"), sonnet55("high")],
   }),
   preset({
@@ -282,6 +302,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "버그 잡기",
     description: "오류 원인 찾기, 재현하기, 고치기",
     aliases: ["버그", "버그 수정", "오류", "오류 수정", "에러", "원인 분석", "디버깅", "bug", "bugfix", "error", "debugging"],
+    verify: "code",
     candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "xhigh"), sonnet55("high")],
   }),
   // 구현 1순위가 Opus이므로, 검수는 다른 회사 모델인 네온 xhigh를 1순위로 두어 서로 다른 눈으로 봅니다.
@@ -291,6 +312,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "코드 검수",
     description: "만든 코드를 다른 눈으로 검토, 보안 점검(고치지 않음)",
     aliases: ["검수", "리뷰", "코드 리뷰", "검토", "보안 점검", "review", "audit", "security"],
+    crossVendor: true,
     candidates: [gemini("gemini-4-neon", "xhigh"), claude("claude-opus-5-6", "high"), sonnet55("high")],
   }),
   preset({
@@ -299,6 +321,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "UI·웹 화면",
     description: "화면 디자인, HTML·CSS, 버튼과 배치 만들기·고치기",
     aliases: ["UI", "웹 화면", "화면 디자인", "프론트엔드", "홈페이지", "frontend", "html", "css"],
+    verify: "visual",
     candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "high"), sonnet55("high")],
   }),
   preset({
@@ -307,6 +330,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "Unity 게임 개발",
     description: "C# 스크립트, 씬·프리팹, 셰이더, 에디터 작업",
     aliases: ["유니티", "게임", "게임 개발", "셰이더", "game", "shader", "c#"],
+    verify: "code",
     candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "high"), sonnet55("high")],
   }),
   preset({
@@ -316,6 +340,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     description: "로컬 AI 모델 설치, LoRA 학습, ComfyUI 구성",
     aliases: ["모델 설치", "로컬 모델", "로라", "LoRA", "LoRA 학습", "모델 학습", "파인튜닝", "training", "fine-tuning"],
     gpu: true,
+    verify: "code",
     candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "high"), sonnet55("high")],
   }),
 
@@ -357,6 +382,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     description: "있는 이미지 고치기: 부분 다시 그리기, 배경 제거, 보정, 확대",
     aliases: ["이미지 편집", "이미지 보정", "그림 수정", "배경 제거", "인페인트", "업스케일", "inpaint", "upscale"],
     gpu: true,
+    verify: "visual",
     candidates: [claude("claude-opus-5-6", "medium"), gemini("gemini-4-carbon", "high"), sonnet55("medium")],
   }),
   preset({
@@ -366,6 +392,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     description: "새 이미지 만들기: 일러스트, 캐릭터 시트, ComfyUI 실행",
     aliases: ["이미지 만들기", "그림 생성", "그림 그리기", "일러스트 생성", "캐릭터 시트", "comfyui", "image-generation"],
     gpu: true,
+    verify: "visual",
     candidates: [claude("claude-opus-5-6", "medium"), gemini("gemini-4-carbon", "high"), sonnet55("medium")],
   }),
   preset({
@@ -383,6 +410,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     description: "걷기·달리기 스프라이트, 움직이는 이미지(GIF), 짧은 영상 만들기",
     aliases: ["스프라이트", "애니메이션", "영상", "영상 제작", "동영상", "움짤", "GIF", "sprite", "video"],
     gpu: true,
+    verify: "visual",
     candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-carbon", "high"), sonnet55("high")],
   }),
   preset({
@@ -391,6 +419,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "버튜버·캐릭터 모션",
     description: "표정, 입 모양, 눈·몸 움직임, 방송용 효과",
     aliases: ["버튜버", "캐릭터 모션", "모션", "표정", "입 모양", "립싱크", "캐릭터 리깅", "live2d", "motion"],
+    verify: "visual",
     candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "high"), sonnet55("high")],
   }),
   preset({
@@ -400,6 +429,8 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     description: "참고 이미지로 Blender 모델 만들기, 텍스처, 3D 리깅, 파일 변환",
     aliases: ["3D", "3D 모델", "3D 리깅", "블렌더", "모델링", "텍스처", "메시", "blender", "fbx", "mesh"],
     gpu: true,
+    tools: ["blender"],
+    verify: "visual",
     candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-carbon", "high"), sonnet55("high")],
   }),
 ];
@@ -418,13 +449,36 @@ export const orchestratorSettingsSchema = z.object({
 });
 export type OrchestratorSettingsValues = z.infer<typeof orchestratorSettingsSchema>;
 
+/** v3 이하 문서에는 없던 도구·검증 설정을 같은 ID의 기본 카테고리 값으로 채웁니다. */
+function withHarnessDefaults(category: OrchestratorCategory): OrchestratorCategory {
+  const preset = DEFAULT_CATEGORIES.find((c) => c.id === category.id);
+  return preset
+    ? {
+        ...category,
+        toolServers: preset.toolServers,
+        verification: preset.verification,
+        crossVendorReview: preset.crossVendorReview,
+      }
+    : category;
+}
+
+export function migrateOrchestratorSettings(
+  rawValues: unknown,
+  fromVersion: number,
+): OrchestratorSettingsValues {
+  const migrated = migrateToV3(rawValues, fromVersion);
+  return fromVersion <= 3
+    ? { ...migrated, categories: migrated.categories.map(withHarnessDefaults) }
+    : migrated;
+}
+
 /**
- * 오케스트레이터 설정 문서를 최신 v3 스키마로 안전하게 마이그레이션합니다.
+ * 오케스트레이터 설정 문서를 v3 스키마로 안전하게 마이그레이션합니다.
  * - v1 이하: 기본 27개 카테고리를 v3로 교체하고 커스텀 카테고리만 보존·무인 모드 승격.
  * - v2 → v3: 사용자가 수정한 카테고리·후보를 그대로 보존하고, v2 기본값과 일치하는 3개 Fable 칸
  *   (planning 1순위, debug 1순위, research 2순위)만 Opus 5.6(high)로 교체합니다.
  */
-export function migrateOrchestratorSettings(
+function migrateToV3(
   rawValues: unknown,
   fromVersion: number,
 ): OrchestratorSettingsValues {
@@ -511,7 +565,7 @@ export function migrateOrchestratorSettings(
 export const orchestratorSettings = defineSettings({
   id: "orchestrator",
   scope: "host",
-  version: 3,
+  version: 4,
   schema: orchestratorSettingsSchema,
   migrate: migrateOrchestratorSettings,
 });
@@ -733,6 +787,12 @@ export const autoRankRpc = defineRpc({
   }),
 });
 
+/** 호스트에 등록된 도구 서버 이름과 이미 갖고 있는 프로바이더(실행 정보와 비밀 값은 내보내지 않음). */
+export const catalogToolServerSchema = z.object({
+  name: z.string(),
+  owners: z.array(z.string()),
+});
+
 export const catalogRpc = defineRpc({
   name: "orchestrator.catalog",
   input: z.object({}),
@@ -740,6 +800,7 @@ export const catalogRpc = defineRpc({
     providers: z.array(catalogProviderInfoSchema),
     models: z.array(catalogModelOptionSchema),
     quotaPools: z.array(quotaPoolSummarySchema),
+    toolServers: z.array(catalogToolServerSchema),
     fetchedAt: z.string(),
   }),
 });
