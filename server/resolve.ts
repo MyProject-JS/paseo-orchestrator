@@ -58,6 +58,8 @@ export interface ResolveRouteInput {
   callerModel?: string | null;
   // 연속 실패로 쉬고 있는 모델(key: 소문자 provider/model)
   unhealthyModels?: Readonly<Record<string, UnhealthyModelEntry>>;
+  // 한도 오류로 함께 쉬고 있는 지갑
+  restingPools?: Readonly<Partial<Record<ResolvedQuotaPool, UnhealthyModelEntry>>>;
   routeId: string;
   nowMs?: number;
 }
@@ -215,13 +217,15 @@ export function buildWorkerBriefPrefix(
     `[ORCHESTRA_WORKER] 당신은 오케스트레이터가 "${category.label}" (${rank}순위) 작업으로 배정한 단일 하위 작업자입니다.`,
     "- 재위임 및 타 에이전트 호출 금지: 다른 에이전트를 생성(create_agent)하거나 호출(send_agent_prompt)하지 말고 맡은 작업만 직접 수행하세요. 마지막 답변에 작업 결과를 정리해 적으면 부모 에이전트에게 자동으로 전달됩니다. 보고는 한국어로 쓰세요.",
     "- 확인 창 없이 실행되는 설정입니다. 맡은 작업에 필요한 파일 수정은 그대로 하되, 삭제, 프로그램 설치, 시스템 설정 변경, 실행 중인 프로그램 종료는 지시문에 적힌 것만 하세요. 애매하면 하지 말고 보고하세요.",
-    ...buildCategoryRules(category, inputFiles, [VERIFICATION_LAST_LINE]),
+    ...buildCategoryRules(category, inputFiles, [VERIFICATION_FIRST_LINE]),
+    "- 보고 형식: 결론부터 쓰고 전체를 3,500자 이내로 쓰세요. 넘치면 중요한 것부터 적고 무엇을 생략했는지 알리세요.",
   ];
   return lines.join("\n");
 }
 
-const VERIFICATION_LAST_LINE =
-  '- 마지막 줄 형식: "검증: 통과 | 실패 | 미실시 — 근거" 중 하나로 끝내세요. 확인하지 않은 것을 통과로 적지 마세요.';
+// 완료 알림은 앞부분만 전달될 수 있어 판정을 맨 앞에 쓰게 합니다.
+const VERIFICATION_FIRST_LINE =
+  '- 첫 줄 형식: 마지막 답변을 "검증: 통과 | 실패 | 미실시 — 근거" 중 하나로 시작하세요. 확인하지 않은 것을 통과로 적지 마세요.';
 
 /** 작업 유형에 따라 달라지는 지시. 보고 형식은 호출하는 쪽이 정합니다. */
 export function buildCategoryRules(
@@ -580,9 +584,11 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
 
     const picked = { rank, candidate, pool, sameVendor };
     const unhealthy = input.settings.autoCircuitBreaker
-      ? input.unhealthyModels?.[providerModel.toLowerCase()]
+      ? [input.unhealthyModels?.[providerModel.toLowerCase()], input.restingPools?.[pool]].find(
+          (entry) => entry && entry.cooldownUntilMs > nowMs,
+        )
       : undefined;
-    if (unhealthy && unhealthy.cooldownUntilMs > nowMs) {
+    if (unhealthy) {
       const minutes = Math.ceil((unhealthy.cooldownUntilMs - nowMs) / 60_000);
       const reason = `최근 실패로 ${minutes}분간 쉬는 중${unhealthy.lastError ? `: ${unhealthy.lastError}` : ""}`;
       skipped.push({ rank, providerModel, reason });
@@ -646,11 +652,11 @@ function buildNextSteps(
 ): string[] {
   const steps = [
     "create_agent 호출 시 createAgentArgs의 필드를 그대로 전달하고, 필수 필드인 title(60자 이내)과 initialPrompt(맨 첫 줄에 briefPrefix를 그대로 붙인 뒤 작업 지시 작성)를 함께 넣으세요.",
-    `워커 완료(finished) 알림이 오더라도 응답이 비어 있거나 'agent executor error' 같은 오류 문구뿐이면 실패입니다. 실패하면 retryOf에 "${routeId}"를 넣어 resolve_orchestrator_route를 다시 호출해 다음 순위로 재시도하세요. 'AI credits balance is too low'나 usage limit 같은 한도 소진이면 failedQuotaPools에 이 응답의 quotaPool 값도 함께 넣으세요.`,
+    `완료(finished) 알림이 와도 응답이 비어 있거나 오류 문구뿐이면 실패입니다. 실패하면 retryOf에 "${routeId}"를 넣어 resolve_orchestrator_route를 다시 호출해 다음 순위로 재시도하세요. 'AI credits balance is too low'나 usage limit 같은 한도 소진이면 failedQuotaPools에 이 응답의 quotaPool 값도 함께 넣으세요.`,
   ];
   if (category.verification !== "none" && category.verification !== "audit") {
     steps.push(
-      `워커 답변의 마지막 "검증:" 줄과 근거를 확인하세요. 실패·미실시이거나 근거가 없으면 완료로 처리하지 말고, 남은 문제와 이미 바뀐 파일을 지시문에 적어 retryOf "${routeId}"로 다음 순위에 넘기세요. 전용 도구나 프로그램이 꺼져 있는 문제라면 모델을 바꾸지 말고 사용자에게 알리세요.`,
+      `워커 답변 첫머리의 "검증:" 줄과 근거를 확인하세요. 실패·미실시이거나 근거가 없으면 완료로 처리하지 말고, 남은 문제와 이미 바뀐 파일을 지시문에 적어 retryOf "${routeId}"로 다음 순위에 넘기세요. 전용 도구나 프로그램이 꺼져 있는 문제라면 모델을 바꾸지 말고 사용자에게 알리세요.`,
     );
   }
   if (producesReviewableWork(category)) {
@@ -718,4 +724,20 @@ function buildSuccessResult(params: {
     briefPrefix: buildWorkerBriefPrefix(params.category, params.rank, params.inputFiles),
     nextSteps: buildNextSteps(params.category, params.routeId, createAgentArgs.provider),
   };
+}
+
+/** 텍스트만 읽는 모델도 원인과 대안을 알 수 있도록 배정 실패를 풀어 씁니다. */
+export function describeRouteFailure(failure: ResolvedRouteFailure): string {
+  return [
+    `배정 실패 (${failure.code}): ${failure.message}`,
+    ...(failure.skipped?.length
+      ? ["건너뛴 후보:", ...failure.skipped.map((s) => `- ${s.rank}순위 ${s.providerModel}: ${s.reason}`)]
+      : []),
+    ...(failure.availableCategories?.length
+      ? [
+          "사용 가능한 카테고리 목록:",
+          ...failure.availableCategories.map((c) => `- ${c.id} (${c.label}): ${c.description}`),
+        ]
+      : []),
+  ].join("\n");
 }

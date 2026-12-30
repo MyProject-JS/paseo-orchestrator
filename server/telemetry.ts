@@ -1,4 +1,5 @@
-import type { WorkerModelHealth } from "../shared/orchestrator";
+import { inferQuotaPool, type ResolvedQuotaPool, type WorkerModelHealth } from "../shared/orchestrator";
+import type { TurnOutcome } from "./worker-report";
 
 /**
  * 워커 실행 결과(성공/실패/지연 시간)를 추적하고 연속 실패 모델에 자동 서킷 브레이커(일시 쿨다운)를 적용합니다.
@@ -14,6 +15,7 @@ export interface UnhealthyModelEntry {
 interface InternalStats {
   successCount: number;
   failureCount: number;
+  unverifiedCount: number;
   consecutiveFailures: number;
   totalDurationMs: number;
   durationSamples: number;
@@ -26,16 +28,30 @@ const DEFAULT_FAILURE_THRESHOLD = 3;
 const DEFAULT_COOLDOWN_MS = 30 * 60_000; // 30분
 const QUOTA_ERROR_COOLDOWN_MS = 10 * 60_000; // 10분
 
-const QUOTA_ERROR_PATTERN =
-  /ai credits balance is too low|usage limit|rate limit|quota exceeded|insufficient_quota|too many requests|\b429\b/i;
+const POOL_EXHAUSTED_PATTERN =
+  /ai credits balance is too low|usage limit|quota exceeded|insufficient_quota|resource_exhausted/i;
+// 순간적인 호출 제한은 모델마다 따로 걸리므로 지갑 전체를 쉬게 하지 않습니다.
+const RATE_LIMIT_PATTERN = /rate limit|too many requests|\b429\b/i;
+const MODEL_REFUSED_PATTERN =
+  /unknown model|model\b[^\n]{0,80}\b(?:not (?:found|available|supported)|does not exist)|not_found \(code 404\)/i;
 
-export const isQuotaError = (message: string) => QUOTA_ERROR_PATTERN.test(message);
+export const isQuotaError = (message: string) =>
+  POOL_EXHAUSTED_PATTERN.test(message) || RATE_LIMIT_PATTERN.test(message);
+
+function poolOf(providerModel: string): ResolvedQuotaPool {
+  const [provider = "", model = ""] = providerModel.split(/\/(.*)/);
+  return inferQuotaPool(provider, model);
+}
 
 export class WorkerHealthTracker {
   private readonly workers = new Map<string, string>();
   // 모델 확인이 첫 턴보다 늦을 수 있어 시작 시각은 따로 보관합니다.
   private readonly turnStarts = new Map<string, number>();
   private readonly stats = new Map<string, InternalStats>();
+  private readonly restingPools = new Map<
+    ResolvedQuotaPool,
+    { sinceMs: number; untilMs: number; lastError: string }
+  >();
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
 
@@ -69,10 +85,7 @@ export class WorkerHealthTracker {
   /** agent.turn.after 이벤트를 반영해 성공/실패 및 서킷 브레이커 상태를 갱신합니다. */
   recordTurnOutcome(
     agentId: string,
-    outcome:
-      | { kind: "completed" }
-      | { kind: "failed"; error?: { message?: string; code?: string } }
-      | { kind: "canceled"; reason?: string },
+    outcome: TurnOutcome | { kind: "unverified" },
     nowMs = Date.now(),
   ): void {
     const startedAtMs = this.turnStarts.get(agentId);
@@ -89,34 +102,62 @@ export class WorkerHealthTracker {
     }
     entry.lastStatusAtMs = nowMs;
 
-    if (outcome.kind === "completed") {
-      entry.successCount += 1;
-      entry.consecutiveFailures = 0;
-      entry.cooldownUntilMs = null;
+    if (outcome.kind === "failed") {
+      const message = [outcome.error?.code, outcome.error?.message].filter(Boolean).join(": ");
+      this.recordFailure(providerModel, message, nowMs);
       return;
     }
 
-    // outcome.kind === "failed"
-    const errMsg = [outcome.error?.code, outcome.error?.message]
-      .filter(Boolean)
-      .join(": ")
-      .slice(0, 200);
+    // 검증 실패는 결과물의 문제이고 모델은 응답했으므로 쉬게 하지 않습니다.
+    if (outcome.kind === "completed") {
+      entry.successCount += 1;
+    } else {
+      entry.unverifiedCount += 1;
+    }
+    entry.consecutiveFailures = 0;
+    entry.cooldownUntilMs = null;
+    const pool = poolOf(providerModel);
+    const resting = this.restingPools.get(pool);
+    // 한도가 떨어지기 전에 시작한 턴의 성공은 회복의 근거가 아닙니다.
+    if (resting && startedAtMs !== undefined && startedAtMs > resting.sinceMs) {
+      this.restingPools.delete(pool);
+    }
+  }
+
+  /** 실행 오류나 생성 거부를 기록합니다. 다시 해도 같은 결과인 오류는 1회만 나도 쉬게 합니다. */
+  recordFailure(providerModel: string, message: string, nowMs = Date.now()): void {
+    const entry = this.getOrCreate(providerModel);
+    const lastError = message.slice(0, 200) || "실행 실패";
     entry.failureCount += 1;
     entry.consecutiveFailures += 1;
-    entry.lastError = errMsg || "실행 실패";
+    entry.lastError = lastError;
+    entry.lastStatusAtMs = nowMs;
 
-    if (QUOTA_ERROR_PATTERN.test(entry.lastError)) {
-      // 한도·크레딧 소진 오류는 1회만 나도 짧은 쿨다운을 즉시 겁니다.
-      entry.cooldownUntilMs = Math.max(
-        entry.cooldownUntilMs ?? 0,
-        nowMs + QUOTA_ERROR_COOLDOWN_MS,
-      );
-    } else if (entry.consecutiveFailures >= this.failureThreshold) {
-      entry.cooldownUntilMs = Math.max(
-        entry.cooldownUntilMs ?? 0,
-        nowMs + this.cooldownMs,
-      );
+    const rest = (durationMs: number) => {
+      entry.cooldownUntilMs = Math.max(entry.cooldownUntilMs ?? 0, nowMs + durationMs);
+    };
+    if (isQuotaError(message)) {
+      rest(QUOTA_ERROR_COOLDOWN_MS);
+      const pool = poolOf(providerModel);
+      // Fable은 전용 주간 한도가 따로 있어 같은 지갑의 다른 모델까지 쉬게 하지 않습니다.
+      const ownLimit = providerModel.toLowerCase().includes("fable");
+      if (POOL_EXHAUSTED_PATTERN.test(message) && pool !== "other" && !ownLimit) {
+        this.restingPools.set(pool, { sinceMs: nowMs, untilMs: nowMs + QUOTA_ERROR_COOLDOWN_MS, lastError });
+      }
+    } else if (MODEL_REFUSED_PATTERN.test(message) || entry.consecutiveFailures >= this.failureThreshold) {
+      rest(this.cooldownMs);
     }
+  }
+
+  /** 한도 오류가 나서 같은 지갑의 모델을 모두 쉬게 하는 지갑 목록입니다. */
+  getRestingPools(nowMs = Date.now()): Partial<Record<ResolvedQuotaPool, UnhealthyModelEntry>> {
+    const result: Partial<Record<ResolvedQuotaPool, UnhealthyModelEntry>> = {};
+    for (const [pool, { untilMs, lastError }] of this.restingPools) {
+      if (untilMs > nowMs) {
+        result[pool] = { consecutiveFailures: 1, cooldownUntilMs: untilMs, lastError };
+      }
+    }
+    return result;
   }
 
   /** 현재 라우팅 시점에 쿨다운이 활성화된 모델 맵을 반환합니다. */
@@ -138,14 +179,16 @@ export class WorkerHealthTracker {
   getSnapshots(nowMs = Date.now()): WorkerModelHealth[] {
     const list: WorkerModelHealth[] = [];
     for (const [providerModel, entry] of this.stats.entries()) {
-      const activeCooldown =
-        entry.cooldownUntilMs !== null && entry.cooldownUntilMs > nowMs
-          ? new Date(entry.cooldownUntilMs).toISOString()
-          : null;
+      const restUntilMs = Math.max(
+        entry.cooldownUntilMs ?? 0,
+        this.restingPools.get(poolOf(providerModel))?.untilMs ?? 0,
+      );
+      const activeCooldown = restUntilMs > nowMs ? new Date(restUntilMs).toISOString() : null;
       list.push({
         providerModel,
         successCount: entry.successCount,
         failureCount: entry.failureCount,
+        unverifiedCount: entry.unverifiedCount,
         consecutiveFailures: entry.consecutiveFailures,
         avgDurationMs:
           entry.durationSamples > 0
@@ -170,6 +213,7 @@ export class WorkerHealthTracker {
   /** 특정 모델 또는 전체 서킷 브레이커·실행 통계를 초기화합니다. */
   reset(providerModel?: string): void {
     if (providerModel) {
+      this.restingPools.delete(poolOf(providerModel));
       const key = providerModel.toLowerCase();
       for (const existingKey of this.stats.keys()) {
         if (existingKey.toLowerCase() === key) {
@@ -179,12 +223,13 @@ export class WorkerHealthTracker {
       return;
     }
     this.stats.clear();
+    this.restingPools.clear();
   }
 
   clearAll(): void {
     this.workers.clear();
     this.turnStarts.clear();
-    this.stats.clear();
+    this.reset();
   }
 
   private getOrCreate(providerModel: string): InternalStats {
@@ -193,6 +238,7 @@ export class WorkerHealthTracker {
       existing = {
         successCount: 0,
         failureCount: 0,
+        unverifiedCount: 0,
         consecutiveFailures: 0,
         totalDurationMs: 0,
         durationSamples: 0,

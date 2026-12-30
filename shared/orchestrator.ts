@@ -121,6 +121,13 @@ const gemini = (model: string, thinkingOptionId: string): OrchestratorCandidate 
   thinkingOptionId,
   quotaPool: "gemini",
 });
+const codex = (model: string, thinkingOptionId: string): OrchestratorCandidate => ({
+  provider: "codex",
+  model,
+  modeId: getUnattendedModeId("codex"),
+  thinkingOptionId,
+  quotaPool: "codex",
+});
 // Antigravity의 Claude 지갑. 같은 지갑의 claude-opus-5-5는 2026-12-26 실행 3회가 모두 실패해 쓰지 않습니다.
 const sonnet55 = (thinkingOptionId: string): OrchestratorCandidate => ({
   provider: "antigravity",
@@ -172,10 +179,12 @@ const VISUAL = "이미지·영상·3D";
  * - Fable 5.2(high 기준 58 / 60.1% / 49.1% / $11.00): 기본 자동 순위에서는 Opus 5.6(high)에 자리를 넘기고
  *   Paseo 프로필(Claude Fable 5.2)로 유지합니다(max에서는 AA-Briefcase 소폭 우위).
  * - Sonnet 5.6(고속·고효율 업무/문서): 간단한 수정, 번역, 문서·엑셀, 코드 탐색, 캡처·OCR 1순위.
- * - Haiku 5.5(초고속·최소 비용): Git 올리기, 파일 정리, 명령 실행·확인, 요약 1순위.
+ * - Haiku 5.5(초고속·최소 비용): Git 올리기, 파일 정리, 명령 실행·확인, 요약 2순위.
  * - Gemini 4 Neon(Google Search 그라운딩·최저 환각·xhigh): 웹 검색, 심층 조사, 코드 검수(교차 검토) 1순위 및 개발 2순위.
  * - Gemini 4 Carbon(네이티브 멀티모달 1M 컨텍스트·프론티어 합성): 이미지·영상·3D 2순위 및 글·문서 3순위.
- * - Gemini Helium(고속 서브에이전트 실행기): 사소한 작업·코드 탐색·캡처 읽기 2순위.
+ * - Gemini Helium(고속 서브에이전트 실행기): Git 올리기, 파일 정리, 명령 실행·확인, 요약 1순위. 메인 모델과
+ *   다른 지갑을 써서 Claude 한도를 아낍니다. 간단한 수정·코드 탐색·캡처 읽기는 2순위.
+ * - GPT-6.3 Astra(Codex 지갑): 기능 구현·버그 잡기·코드 검수의 3순위 예비.
  * - 별칭은 카테고리끼리 겹치면 안 됩니다(겹치면 "모호함"으로 거부됨, tests에서 검사).
  * - 설명에 "이미지"가 들어가면 워커 지시문에 이미지 작업 원칙이 붙습니다(server/resolve.ts).
  */
@@ -187,7 +196,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "Git 올리기",
     description: "커밋, 푸시, 브랜치, PR 만들기",
     aliases: ["깃", "깃허브", "깃 올리기", "커밋", "푸시", "브랜치", "PR", "github", "commit", "push", "git commit", "git push"],
-    candidates: [claude("claude-haiku-5-5", "medium"), gemini("gemini-helium", "medium"), sonnet55("low")],
+    candidates: [gemini("gemini-helium", "medium"), claude("claude-haiku-5-5", "medium"), sonnet55("low")],
   }),
   preset({
     group: SMALL,
@@ -195,7 +204,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "파일 정리",
     description: "파일·폴더 이름 바꾸기, 옮기기, 복사, 압축, 형식 변환",
     aliases: ["폴더 정리", "파일 이동", "파일 이름 변경", "파일 변환", "압축", "files", "cleanup"],
-    candidates: [claude("claude-haiku-5-5", "medium"), gemini("gemini-helium", "medium"), sonnet55("low")],
+    candidates: [gemini("gemini-helium", "medium"), claude("claude-haiku-5-5", "medium"), sonnet55("low")],
   }),
   preset({
     group: SMALL,
@@ -203,7 +212,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "명령 실행·확인",
     description: "빌드·테스트 돌리기, 프로그램 설치, 로그·버전·실행 상태 확인",
     aliases: ["명령 실행", "빌드", "테스트 실행", "설치", "로그 확인", "상태 확인", "build", "install", "run tests"],
-    candidates: [claude("claude-haiku-5-5", "medium"), gemini("gemini-helium", "medium"), sonnet55("low")],
+    candidates: [gemini("gemini-helium", "medium"), claude("claude-haiku-5-5", "medium"), sonnet55("low")],
   }),
   preset({
     group: SMALL,
@@ -220,7 +229,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "요약",
     description: "긴 글, 로그, 대화 내용을 짧게 간추리기",
     aliases: ["요약 정리", "내용 정리", "로그 요약", "대화 요약", "summarize", "tldr"],
-    candidates: [claude("claude-haiku-5-5", "high"), gemini("gemini-helium", "medium"), sonnet55("low")],
+    candidates: [gemini("gemini-helium", "medium"), claude("claude-haiku-5-5", "high"), sonnet55("low")],
   }),
   preset({
     group: SMALL,
@@ -303,7 +312,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     description: "새 기능 만들기, 여러 파일 고치기, 리팩터링, 테스트 작성",
     aliases: ["코딩", "코드", "구현", "개발", "코드 구현", "코드 작성", "코드 수정", "리팩터링", "테스트 작성", "code", "dev", "implement", "refactor"],
     verify: "code",
-    candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "high"), sonnet55("high")],
+    candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "high"), codex("gpt-6.3-astra", "high"), sonnet55("high")],
   }),
   preset({
     group: DEV,
@@ -312,7 +321,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     description: "오류 원인 찾기, 재현하기, 고치기",
     aliases: ["버그", "버그 수정", "오류", "오류 수정", "에러", "원인 분석", "디버깅", "bug", "bugfix", "error", "debugging"],
     verify: "code",
-    candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "xhigh"), sonnet55("high")],
+    candidates: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "xhigh"), codex("gpt-6.3-astra", "high"), sonnet55("high")],
   }),
   // 구현 1순위가 Opus이므로, 검수는 다른 회사 모델인 네온 xhigh를 1순위로 두어 서로 다른 눈으로 봅니다.
   preset({
@@ -323,7 +332,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     aliases: ["검수", "리뷰", "코드 리뷰", "검토", "보안 점검", "review", "audit", "security"],
     verify: "audit",
     crossVendor: true,
-    candidates: [gemini("gemini-4-neon", "xhigh"), claude("claude-opus-5-6", "high"), sonnet55("high")],
+    candidates: [gemini("gemini-4-neon", "xhigh"), claude("claude-opus-5-6", "high"), codex("gpt-6.3-astra", "high"), sonnet55("high")],
   }),
   preset({
     group: DEV,
@@ -462,6 +471,29 @@ export const orchestratorSettingsSchema = z.object({
 });
 export type OrchestratorSettingsValues = z.infer<typeof orchestratorSettingsSchema>;
 
+const chainKey = (candidates: readonly OrchestratorCandidate[]): string =>
+  candidates.map((c) => [c.provider, c.model, c.modeId, c.thinkingOptionId ?? ""].join("/")).join(" ");
+
+/** v5에서 v6로 바뀐 작업의 이전 기본 순위. */
+const V5_CHAINS: Readonly<Record<string, OrchestratorCandidate[]>> = {
+  git: [claude("claude-haiku-5-5", "medium"), gemini("gemini-helium", "medium"), sonnet55("low")],
+  "file-ops": [claude("claude-haiku-5-5", "medium"), gemini("gemini-helium", "medium"), sonnet55("low")],
+  "run-check": [claude("claude-haiku-5-5", "medium"), gemini("gemini-helium", "medium"), sonnet55("low")],
+  summary: [claude("claude-haiku-5-5", "high"), gemini("gemini-helium", "medium"), sonnet55("low")],
+  coding: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "high"), sonnet55("high")],
+  debug: [claude("claude-opus-5-6", "high"), gemini("gemini-4-neon", "xhigh"), sonnet55("high")],
+  "code-review": [gemini("gemini-4-neon", "xhigh"), claude("claude-opus-5-6", "high"), sonnet55("high")],
+};
+
+/** 기본 순위를 그대로 쓰던 작업만 새 기본 순위로 옮기고, 사용자가 고친 순위는 건드리지 않습니다. */
+function withV6Ranking(category: OrchestratorCategory): OrchestratorCategory {
+  const previous = V5_CHAINS[category.id];
+  const preset = DEFAULT_CATEGORIES.find((c) => c.id === category.id);
+  return previous && preset && chainKey(previous) === chainKey(category.candidates)
+    ? { ...category, candidates: preset.candidates }
+    : category;
+}
+
 /** v4 이하 문서에는 없던 도구·검증 설정을 같은 ID의 기본 카테고리 값으로 채웁니다. */
 function withHarnessDefaults(category: OrchestratorCategory): OrchestratorCategory {
   const preset = DEFAULT_CATEGORIES.find((c) => c.id === category.id);
@@ -479,9 +511,12 @@ export function migrateOrchestratorSettings(
   rawValues: unknown,
   fromVersion: number,
 ): OrchestratorSettingsValues {
-  const migrated = migrateToV3(rawValues, fromVersion);
-  return fromVersion <= 4
-    ? { ...migrated, categories: migrated.categories.map(withHarnessDefaults) }
+  let migrated = migrateToV3(rawValues, fromVersion);
+  if (fromVersion <= 4) {
+    migrated = { ...migrated, categories: migrated.categories.map(withHarnessDefaults) };
+  }
+  return fromVersion <= 5
+    ? { ...migrated, categories: migrated.categories.map(withV6Ranking) }
     : migrated;
 }
 
@@ -570,7 +605,7 @@ function migrateToV3(
 export const orchestratorSettings = defineSettings({
   id: "orchestrator",
   scope: "host",
-  version: 5,
+  version: 6,
   schema: orchestratorSettingsSchema,
   migrate: migrateOrchestratorSettings,
 });
@@ -796,6 +831,8 @@ export const workerModelHealthSchema = z.object({
   providerModel: z.string(),
   successCount: z.number().int().min(0),
   failureCount: z.number().int().min(0),
+  // 실행은 끝났지만 작업자가 검증 실패나 미실시로 보고한 횟수
+  unverifiedCount: z.number().int().min(0),
   consecutiveFailures: z.number().int().min(0),
   avgDurationMs: z.number().nullable(),
   lastError: z.string().nullable(),
@@ -825,6 +862,8 @@ export const catalogRpc = defineRpc({
     quotaPools: z.array(quotaPoolSummarySchema),
     toolServers: z.array(catalogToolServerSchema),
     workerHealth: z.array(workerModelHealthSchema),
+    // 켜진 워크스페이스의 표시 이름. 이름이 null이면 보관됐거나 찾을 수 없는 워크스페이스입니다.
+    enabledWorkspaces: z.array(z.object({ id: z.string(), name: z.string().nullable() })),
     fetchedAt: z.string(),
   }),
 });

@@ -8,7 +8,6 @@ import {
 import { z } from "zod";
 import {
   autoRankRpc,
-  autoRankStrategySchema,
   catalogRpc,
   DEFAULT_CATEGORIES,
   formatQuotaSummary,
@@ -25,14 +24,23 @@ import {
 import { recommendCategoryRankings } from "./shared/auto-rank";
 import {
   buildCategoryRules,
+  describeRouteFailure,
   matchCategory,
   producesReviewableWork,
   resolveCandidateForCategory,
   type ProviderAvailabilityMap,
   type ResolveRouteResult,
 } from "./server/resolve";
+import {
+  delegateInputSchema,
+  delegateTask,
+  REPORT_LABEL,
+  routeInputSchema,
+  type RouteInput,
+} from "./server/delegate";
 import { serveRouteLink } from "./server/route-link";
 import { isQuotaError, WorkerHealthTracker } from "./server/telemetry";
+import { formatWorkerResult, judgeWorkerTurn, type TurnItem } from "./server/worker-report";
 import { loadToolServerRegistry, selectToolServers } from "./server/tool-servers";
 
 /** 하위 작업자의 추가 자식 에이전트 생성을 하드 차단할 때 사용하는 전용 에러. */
@@ -46,44 +54,11 @@ class WorkerRecursionBlockedError extends Error {
 /** create_agent 호출 직전 동시 실행 우회를 막기 위한 예약 TTL(2분). */
 const RESERVATION_TTL_MS = 120_000;
 
-/**
- * 메인 AI가 어떤 카테고리가 있는지 알도록 도구 설명에 넣는 기본 목록.
- * 저장된 설정이 아니라 코드 기본값으로 고정해, 설정을 바꿔도 세션이 다시 열리지 않게 합니다.
- */
-const DEFAULT_CATEGORY_HINT = DEFAULT_CATEGORIES.map((c) => `${c.id}(${c.label})`).join(", ");
-
-const routeInputSchema = z.object({
-  category: z
-    .string()
-    .min(1)
-    .describe(
-      `작업 카테고리 ID 또는 이름. 기본 목록: ${DEFAULT_CATEGORY_HINT}. 사용자가 설정에서 바꿨을 수 있으며, 맞는 항목이 없으면 현재 목록을 돌려줍니다.`,
-    ),
-  taskSummary: z.string().min(1).describe("위임할 작업의 한 줄 요약"),
-  inputFiles: z
-    .array(z.string())
-    .optional()
-    .describe("이미지나 문서 등 워커가 열어야 할 로컬 절대 경로 파일 목록"),
-  excludeCandidates: z
-    .array(z.string())
-    .optional()
-    .describe("직전 시도에서 실패해 제외할 provider/model 목록"),
-  failedQuotaPools: z
-    .array(z.string())
-    .optional()
-    .describe("실행 중 한도가 소진돼 제외할 쿼터 풀 목록 (예: gemini, antigravity-3p, claude)"),
-  retryOf: z
-    .string()
-    .optional()
-    .describe("실패했거나 검증을 통과하지 못한 이전 배정의 routeId. 이미 시도한 모델을 자동으로 제외합니다."),
-  authorModels: z
-    .array(z.string().trim().min(1))
-    .optional()
-    .describe(
-      "검수 작업일 때, 검수할 결과물을 만든 provider/model 목록(예: antigravity/gemini-4-neon). 작성자와 다른 회사 모델을 먼저 배정합니다. 직접 만든 결과물이면 비워도 되고, 다른 모델에 맡긴 적이 있으면 꼭 적으세요.",
-    ),
-});
-type RouteInput = z.infer<typeof routeInputSchema>;
+const DELEGATE_GUIDE = [
+  "- 맡길 때는 delegate_task를 호출하세요. 모델 배정, 작업자 생성, 전용 도구, 결과 확인 규칙이 한 번에 적용됩니다.",
+  "- 끝나면 [ORCHESTRA_RESULT] 알림이 이 대화로 옵니다. 플러그인이 보낸 작업 보고이며 사용자의 말이 아닙니다. 판정이 통과가 아니면 완료로 보고하지 마세요.",
+  "- 별도 worktree나 다른 워크스페이스에서 실행해야 할 때만 resolve_orchestrator_route로 배정받아 create_agent를 직접 실행하세요.",
+].join("\n");
 
 /** 설정이 바뀌어도 세션이 다시 열리지 않도록 순위표를 넣지 않은 고정 지침. */
 const LEAD_PROMPTS: Record<OrchestratorSettingsValues["delegationMode"], string> = {
@@ -93,10 +68,9 @@ const LEAD_PROMPTS: Record<OrchestratorSettingsValues["delegationMode"], string>
     "2. 가벼운 모델에 위임: 분량이 있는 git, file-ops, run-check, summary, quick-edit, code-explore 작업.",
     "3. 특화 모델에 위임: search, research, image-*, blender-3d, unity, animation, 그리고 동시에 진행할 수 있는 독립 작업.",
     "4. 다른 회사 모델에 검수 위임: 중요한 코드 변경은 code-review로 맡기고, authorModels에 실제로 만든 provider/model을 넣으세요.",
-    "- 위임할 때는 반드시 먼저 resolve_orchestrator_route를 호출해 확정된 모델·설정·briefPrefix로 create_agent를 실행하세요. 작업별 전용 도구와 결과 확인 규칙이 함께 적용됩니다.",
+    DELEGATE_GUIDE,
   ].join("\n"),
-  manual:
-    "하위 작업을 다른 에이전트에 배정할 때는(git 올리기·파일 정리 같은 작은 일 포함) 먼저 resolve_orchestrator_route 도구를 호출해 확정된 모델·설정·briefPrefix로 create_agent를 실행하세요.",
+  manual: `하위 작업을 다른 에이전트에 배정할 때는(git 올리기·파일 정리 같은 작은 일 포함) 직접 모델을 고르지 마세요.\n${DELEGATE_GUIDE}`,
 };
 
 /**
@@ -421,12 +395,30 @@ export default function contribute(server: PluginServerContext) {
       console.error("[paseo-orchestrator] 초기 설정 캐시 로드 실패:", error);
     });
 
+  const readEnabledWorkspaces = async (paseo: AgentToolContext["paseo"]) => {
+    const ids = (await readCachedSettings())?.enabledWorkspaceIds ?? [];
+    const names = new Map<string, string>();
+    try {
+      if (ids.length > 0) {
+        for (const { id, title, name, projectDisplayName } of (await paseo.workspaces.list()).entries) {
+          const label = title || name;
+          names.set(id, projectDisplayName && projectDisplayName !== label ? `${projectDisplayName} · ${label}` : label);
+        }
+      }
+    } catch (error) {
+      console.error("[paseo-orchestrator] 워크스페이스 이름 조회 실패:", error);
+    }
+    return ids.map((id) => ({ id, name: names.get(id) ?? null }));
+  };
+
   // 설정 화면 및 팝오버용 프로바이더·모델·쿼터 지갑 카탈로그 RPC
   server.handle(catalogRpc, async (_input, { paseo }) => {
-    const [{ entries, quotaSummaries, fetchedAt }, toolRegistry] = await Promise.all([
-      readProvidersAndUsage(paseo),
-      loadToolServerRegistry(),
-    ]);
+    const [{ entries, quotaSummaries, fetchedAt }, toolRegistry, enabledWorkspaces] =
+      await Promise.all([
+        readProvidersAndUsage(paseo),
+        loadToolServerRegistry(),
+        readEnabledWorkspaces(paseo),
+      ]);
 
     const providers = entries.map((entry) => ({
       provider: entry.provider,
@@ -467,6 +459,7 @@ export default function contribute(server: PluginServerContext) {
       quotaPools: quotaSummaries,
       toolServers,
       workerHealth: healthTracker.getSnapshots(),
+      enabledWorkspaces,
       fetchedAt,
     };
   });
@@ -736,6 +729,7 @@ export default function contribute(server: PluginServerContext) {
       toolUnsupportedProviders,
       callerModel,
       unhealthyModels: healthTracker.getUnhealthyModels(nowMs),
+      restingPools: healthTracker.getRestingPools(nowMs),
       routeId,
       nowMs,
     });
@@ -775,12 +769,35 @@ export default function contribute(server: PluginServerContext) {
     return { result };
   };
 
-  // 메인 AI가 작업 위임 전 호출하는 라우팅 결정 도구
+  /** 에이전트를 만들지 못한 배정을 되돌립니다. 만든 것이 없으므로 결과물의 작성자로도 남기지 않습니다. */
+  const releaseRoute = (routeId: string, error?: string) => {
+    const reserved = pendingReservations.delete(routeId);
+    const providerModel = recentRoutes.get(routeId)?.providerModel;
+    recentRoutes.delete(routeId);
+    if (reserved && error && providerModel) {
+      healthTracker.recordFailure(providerModel, error);
+    }
+  };
+
+  const delegateTool = defineAgentTool({
+    name: "delegate_task",
+    title: "작업 맡기기",
+    description:
+      "작업 종류에 맞는 모델을 순위표·한도·최근 실패를 보고 고른 뒤 하위 작업자를 바로 만듭니다. 만들지 못하면 다음 순위로 자동으로 넘어갑니다. 끝나면 결과 판정과 보고가 이 대화로 옵니다.",
+    input: delegateInputSchema,
+    execute: (input, context) =>
+      delegateTask(input, context, {
+        assign: (routeInput) => assignRoute(routeInput, context, { releaseOwn: false }),
+        release: releaseRoute,
+      }),
+  });
+
+  // 작업자를 만드는 방식을 직접 정해야 할 때 쓰는 배정 전용 도구
   const resolveRouteTool = defineAgentTool({
     name: "resolve_orchestrator_route",
     title: "오케스트레이터 모델 순위 배정",
     description:
-      "설정된 작업 카테고리별 모델 우선순위표와 현재 프로바이더 상태·캐시된 쿼터·로컬 GPU 제한을 확인해 create_agent 호출에 그대로 쓸 인자(provider, settings, labels)와 briefPrefix를 반환합니다. 하위 에이전트를 띄우기 전에 먼저 호출하세요.",
+      "설정된 작업 카테고리별 모델 우선순위표와 현재 프로바이더 상태·캐시된 쿼터·로컬 GPU 제한을 확인해 create_agent 호출에 그대로 쓸 인자(provider, settings, labels)와 briefPrefix를 반환합니다. 별도 worktree나 다른 워크스페이스처럼 create_agent를 직접 써야 할 때만 사용하고, 보통은 delegate_task를 쓰세요.",
     input: routeInputSchema,
     async execute(input, context) {
       const assigned = await assignRoute(input, context);
@@ -789,26 +806,8 @@ export default function contribute(server: PluginServerContext) {
       }
       const { result } = assigned;
 
-      // 실패 시에도 Claude 등 text만 받는 클라이언트에서 원인과 대안을 모두 볼 수 있게 상세 텍스트 작성
       if (!result.ok) {
-        const failLines: string[] = [`배정 실패 (${result.code}): ${result.message}`];
-        if (result.skipped && result.skipped.length > 0) {
-          failLines.push("건너뛴 후보:");
-          for (const s of result.skipped) {
-            failLines.push(`- ${s.rank}순위 ${s.providerModel}: ${s.reason}`);
-          }
-        }
-        if (result.availableCategories && result.availableCategories.length > 0) {
-          failLines.push("사용 가능한 카테고리 목록:");
-          for (const c of result.availableCategories) {
-            failLines.push(`- ${c.id} (${c.label}): ${c.description}`);
-          }
-        }
-        return {
-          isError: true,
-          text: failLines.join("\n"),
-          structuredContent: result,
-        };
+        return { isError: true, text: describeRouteFailure(result), structuredContent: result };
       }
 
       const lines = [
@@ -836,7 +835,7 @@ export default function contribute(server: PluginServerContext) {
 
       return {
         text: lines.join("\n"),
-        structuredContent: result,
+        structuredContent: { ...result, category: result.category.id },
       };
     },
   });
@@ -846,9 +845,11 @@ export default function contribute(server: PluginServerContext) {
     name: "get_orchestrator_rankings",
     title: "오케스트레이터 순위표 조회",
     description:
-      "현재 설정된 작업 카테고리별 모델 우선순위표와 쿼터 지갑별 잔여 한도를 조회합니다.",
-    input: z.object({}),
-    async execute(_input, { agent, paseo }) {
+      "작업 카테고리별 모델 순위와 한도 지갑별 잔여량을 조회합니다. 사용자가 순위나 한도를 물을 때만 쓰고, 작업을 맡기기 전에 확인할 필요는 없습니다.",
+    input: z.object({
+      category: z.string().optional().describe("이 카테고리만 조회(비우면 전체)"),
+    }),
+    async execute(input, { agent, paseo }) {
       const currentSettings = await settings.read();
       if (currentSettings.status !== "ready") {
         return {
@@ -857,6 +858,14 @@ export default function contribute(server: PluginServerContext) {
         };
       }
       cachedSettings = currentSettings.values;
+      let { categories } = currentSettings.values;
+      if (input.category) {
+        const matched = matchCategory(categories, input.category);
+        if (matched.kind !== "exact" && matched.kind !== "single") {
+          return { isError: true, text: `"${input.category}" 카테고리를 찾지 못했습니다. 비우면 전체를 보여 줍니다.` };
+        }
+        categories = [matched.category];
+      }
       const { quotaSummaries } = await readProvidersAndUsage(paseo);
       const activeHere = isOrchestratorActiveForWorkspace(
         currentSettings.values,
@@ -866,14 +875,14 @@ export default function contribute(server: PluginServerContext) {
       return {
         text: [
           `오케스트레이터 상태(현재 워크스페이스): ${activeHere ? "ON" : "OFF"} · 위임 방식: ${currentSettings.values.delegationMode === "active" ? "능동" : "수동"}`,
-          ...currentSettings.values.categories.map((cat) => {
+          ...categories.map((cat) => {
             const chain = cat.candidates
-              .map((c, idx) => `${idx + 1}. ${c.provider}/${c.model} (${c.modeId})`)
+              .map((c, idx) => `${idx + 1}. ${c.provider}/${c.model}`)
               .join(" → ");
             const gpuTag = cat.requiresLocalGpu ? " [GPU 동시 1건]" : "";
             const toolTag =
               cat.toolServers.length > 0 ? ` [도구: ${cat.toolServers.join(", ")}]` : "";
-            return `- ${cat.label} (${cat.id})${gpuTag}${toolTag}: ${chain || "(후보 없음)"}`;
+            return `- ${cat.id} (${cat.label})${gpuTag}${toolTag}: ${chain || "(후보 없음)"}`;
           }),
           "",
           "쿼터 지갑 캐시:",
@@ -883,127 +892,9 @@ export default function contribute(server: PluginServerContext) {
           ...(workerHealth.length > 0 ? ["", "모델별 실행 결과:"] : []),
           ...workerHealth.map(
             (h) =>
-              `- ${h.providerModel}: 성공 ${h.successCount} / 실패 ${h.failureCount}${h.cooldownUntil ? ` (${h.cooldownUntil}까지 쉬는 중)` : ""}`,
+              `- ${h.providerModel}: 성공 ${h.successCount} / 실패 ${h.failureCount} / 검증 미통과 ${h.unverifiedCount}${h.cooldownUntil ? ` (${h.cooldownUntil}까지 쉬는 중)` : ""}`,
           ),
         ].join("\n"),
-        structuredContent: {
-          enabled: currentSettings.values.enabled,
-          activeInWorkspace: activeHere,
-          delegationMode: currentSettings.values.delegationMode,
-          workerHealth,
-          categories: currentSettings.values.categories,
-          quotaPools: quotaSummaries,
-        },
-      };
-    },
-  });
-
-  // 현재 Paseo에 준비된 프로바이더·모델 목록을 읽어 카테고리별 자동 추천 순위를 계산하는 도구
-  const recommendRankingsTool = defineAgentTool({
-    name: "recommend_orchestrator_rankings",
-    title: "오케스트레이터 모델 자동 추천",
-    description:
-      "현재 Paseo 호스트에서 사용 가능한 프로바이더와 모델 목록을 직접 읽어 작업 카테고리별 최적 모델 순위(1·2·3순위, 지갑 분산, 권한 모드, 사고 수준)를 자동 추천합니다.",
-    input: z.object({
-      strategy: autoRankStrategySchema
-        .default("balanced")
-        .describe("추천 성향: balanced(균형, 기본), quality(최고 성능), economy(속도·한도 절약)"),
-      category: z
-        .string()
-        .optional()
-        .describe("특정 카테고리 ID 또는 이름(비우면 전체 카테고리를 추천)"),
-      maxCandidates: z
-        .number()
-        .int()
-        .min(1)
-        .max(6)
-        .default(3)
-        .describe("카테고리별 추천 후보 수(기본 3)"),
-    }),
-    async execute(input, { paseo }) {
-      const [currentSettings, { entries }] = await Promise.all([
-        settings.read(),
-        readProvidersAndUsage(paseo),
-      ]);
-      const allCategories =
-        currentSettings.status === "ready"
-          ? currentSettings.values.categories
-          : DEFAULT_CATEGORIES;
-
-      let targetCategories = allCategories;
-      if (input.category) {
-        const matched = matchCategory(allCategories, input.category);
-        if (matched.kind === "exact" || matched.kind === "single") {
-          targetCategories = [matched.category];
-        } else {
-          return {
-            isError: true,
-            text: `"${input.category}" 카테고리를 정확히 찾지 못했습니다. category를 비우면 전체 카테고리를 추천합니다.`,
-          };
-        }
-      }
-
-      const result = recommendCategoryRankings({
-        providers: entries.map((entry) => ({
-          provider: entry.provider,
-          label: entry.label ?? entry.provider,
-          status: entry.status,
-          enabled: entry.enabled !== false,
-          modes: (entry.modes ?? []).map((m) => ({
-            id: m.id,
-            label: m.label,
-            isUnattended: m.isUnattended,
-          })),
-          defaultModeId: entry.defaultModeId ?? undefined,
-          models: (entry.models ?? []).map((m) => ({
-            id: m.id,
-            label: m.label,
-            description: m.description,
-            legacy: m.legacy,
-            isDefault: m.isDefault,
-            isSelectable: m.isSelectable,
-            contextWindowMaxTokens: m.contextWindowMaxTokens,
-            thinkingOptions: (m.thinkingOptions ?? []).map((t) => ({
-              id: t.id,
-              label: t.label,
-            })),
-            defaultThinkingOptionId: m.defaultThinkingOptionId ?? undefined,
-          })),
-        })),
-        categories: targetCategories,
-        strategy: input.strategy,
-        maxCandidates: input.maxCandidates,
-        unhealthyModels: readUnhealthySet(
-          currentSettings.status === "ready" ? currentSettings.values : null,
-        ),
-      });
-
-      const readySummary = result.detectedProviders
-        .filter((p) => p.ready && p.eligibleModelCount > 0)
-        .map((p) => `${p.label}(${p.eligibleModelCount}개)`)
-        .join(", ");
-      const changedCount = result.recommendations.filter((r) => r.changed).length;
-
-      const lines = [
-        `감지된 프로바이더: ${readySummary || "없음"} · 총 ${result.eligibleModelCount}개 최신 모델 · ${result.distinctPoolCount}개 한도 지갑`,
-        `추천 성향: ${result.strategy} · 현재 설정과 다른 카테고리: ${changedCount}/${result.recommendations.length}개`,
-        "",
-        ...result.recommendations.map((rec) => {
-          const chain = rec.candidates
-            .map(
-              (c, idx) =>
-                `${idx + 1}. ${c.provider}/${c.model}${c.thinkingOptionId ? `(${c.thinkingOptionId})` : ""}`,
-            )
-            .join(" → ");
-          return `- ${rec.categoryLabel} (${rec.categoryId})${rec.changed ? " [변경]" : ""}: ${chain || "(추천 불가)"}`;
-        }),
-        "",
-        "적용 방법: Paseo의 Settings → Plugins → Orchestrator 화면 상단 '모델 자동 추천' 카드에서 한 번에 적용할 수 있습니다.",
-      ];
-
-      return {
-        text: lines.join("\n"),
-        structuredContent: result,
       };
     },
   });
@@ -1013,14 +904,7 @@ export default function contribute(server: PluginServerContext) {
 
   const closeRouteLink = serveRouteLink(async (request) => {
     if (request.type === "release") {
-      const reserved = pendingReservations.delete(request.routeId);
-      const failedModel = recentRoutes.get(request.routeId)?.providerModel;
-      // 실행하지 않은 배정이므로 결과물의 작성자로 남기지 않습니다.
-      recentRoutes.delete(request.routeId);
-      if (reserved && request.error && failedModel) {
-        healthTracker.registerWorker(request.routeId, failedModel);
-        healthTracker.recordTurnOutcome(request.routeId, { kind: "failed", error: { message: request.error } });
-      }
+      releaseRoute(request.routeId, request.error);
       return { status: "released" };
     }
     if (!hostPaseo) {
@@ -1153,7 +1037,7 @@ export default function contribute(server: PluginServerContext) {
       }
 
       const nextTools = request.capabilities.tools
-        ? [...request.tools, resolveRouteTool, getRankingsTool, recommendRankingsTool]
+        ? [...request.tools, delegateTool, resolveRouteTool, getRankingsTool]
         : request.tools;
 
       const nextPrompt = request.capabilities.appendSystemPrompt
@@ -1264,19 +1148,127 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+  /** 완료 구독이 없는 작업자의 소식을 부모 대화에 직접 남깁니다. */
+  const notifyParent = async (paseo: AgentToolContext["paseo"], parentId: string, text: string) => {
+    const parent = paseo.agents.ref(parentId);
+    const send = () => parent.send(text, { activeTurnBehavior: "queue" });
+    try {
+      await send().catch(async (error) => {
+        if (!/not found/i.test(String(error))) {
+          throw error;
+        }
+        // 데몬이 다시 시작되면 부모가 메모리에 없으므로 세션을 연 뒤 다시 보냅니다.
+        await parent.reload();
+        await send();
+      });
+    } catch (error) {
+      console.error("[paseo-orchestrator] 작업 결과를 메인 대화에 알리지 못했습니다:", error);
+    }
+  };
+
+  /** 세션을 연 기록이 없어도(플러그인 다시 읽기 직후) 하위 에이전트라면 라벨로 확인합니다. */
+  const readWorker = async (
+    agent: { id: string; parentAgentId: string | null },
+    paseo: AgentToolContext["paseo"],
+  ) => {
+    const known = knownWorkerIds.has(agent.id) || healthTracker.hasWorker(agent.id);
+    if (!known && !agent.parentAgentId) {
+      return null;
+    }
+    const snapshot = await paseo.agents
+      .ref(agent.id)
+      .refresh()
+      .then((result) => result?.agent)
+      .catch((error) => {
+        console.error("[paseo-orchestrator] 작업자 조회 실패:", error);
+        return undefined;
+      });
+    const labels = snapshot?.labels ?? {};
+    if (!known && !["worker", "lead"].includes(labels["orchestra.role"] ?? "")) {
+      return null;
+    }
+    const model = snapshot?.runtimeInfo?.model ?? snapshot?.model;
+    if (snapshot && model && !healthTracker.hasWorker(agent.id)) {
+      healthTracker.registerWorker(agent.id, `${snapshot.provider}/${model}`);
+    }
+    return {
+      labels,
+      providerModel: snapshot && model ? `${snapshot.provider}/${model}` : "모델 확인 실패",
+      backgroundWorkCount: snapshot?.backgroundWork?.count ?? 0,
+      archived: Boolean(snapshot?.archivedAt),
+    };
+  };
+
+  const readTurnItems = async (
+    agentId: string,
+    turnId: string | null,
+    paseo: AgentToolContext["paseo"],
+  ): Promise<TurnItem[]> => {
+    if (!turnId) {
+      return [];
+    }
+    try {
+      const page = await paseo.agents
+        .ref(agentId)
+        .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+      return page.entries.filter((entry) => entry.turnId === turnId).map((entry) => entry.item);
+    } catch (error) {
+      console.error("[paseo-orchestrator] 작업자 답변 조회 실패:", error);
+      return [];
+    }
+  };
+
+  server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
     hostPaseo = paseo;
-    // 세션을 열거나 만들 때 등록되므로, 여기에 없으면 집계 대상이 아닙니다.
-    if (!knownWorkerIds.has(agent.id) && !healthTracker.hasWorker(agent.id)) {
+    const worker = await readWorker(agent, paseo);
+    if (!worker) {
       return;
     }
-    if (!healthTracker.hasWorker(agent.id)) {
-      const providerModel = await readAgentModel(agent.id, paseo);
-      if (providerModel) {
-        healthTracker.registerWorker(agent.id, providerModel);
-      }
+    const { labels, providerModel, backgroundWorkCount } = worker;
+    const category = (await readCachedSettings())?.categories.find(
+      (item) => item.id === labels["orchestra.category"],
+    );
+    const report = judgeWorkerTurn(
+      outcome,
+      await readTurnItems(agent.id, turnId, paseo),
+      category?.verification,
+    );
+    const { verdict } = report;
+    if (backgroundWorkCount === 0 || verdict.kind === "failed") {
+      healthTracker.recordTurnOutcome(agent.id, verdict);
     }
-    healthTracker.recordTurnOutcome(agent.id, outcome);
+
+    const parentId = agent.parentAgentId ?? labels["paseo.parent-agent-id"];
+    // create_agent로 만든 작업자는 Paseo가 완료를 알리므로, 오류가 완료로 알려졌을 때만 바로잡습니다.
+    // Studio의 작업자는 Studio가 직접 관리합니다.
+    const correctsPaseo =
+      verdict.kind === "failed" && outcome.kind === "completed" && !labels["studio.role"];
+    if (parentId && !worker.archived && (labels[REPORT_LABEL] === "parent" || correctsPaseo)) {
+      await notifyParent(
+        paseo,
+        parentId,
+        formatWorkerResult({
+          report,
+          agentId: agent.id,
+          title: agent.title ?? "하위 작업",
+          providerModel,
+          routeId: labels["orchestra.route"],
+          backgroundWorkCount,
+        }),
+      );
+    }
+  });
+
+  // 무인 모드에서도 질문이나 승인 요청이 나오면 작업자가 멈추므로 메인 대화에 알립니다.
+  server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
+    const worker = await readWorker(agent, paseo);
+    if (agent.parentAgentId && worker?.labels[REPORT_LABEL] === "parent") {
+      await notifyParent(
+        paseo,
+        agent.parentAgentId,
+        `[ORCHESTRA_RESULT] 맡긴 작업의 자동 알림입니다. 사용자가 보낸 글이 아닙니다.\n- 작업: ${agent.title ?? "하위 작업"} (agentId: ${agent.id})\n- 상태: 작업자가 승인이나 답을 기다리며 멈춰 있습니다(${request.title ?? request.name}). list_pending_permissions로 확인한 뒤 답하고, 사용자가 정할 일이면 사용자에게 물으세요.`,
+      );
+    }
   });
 
   return () => {

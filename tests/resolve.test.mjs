@@ -68,6 +68,7 @@ const { loadToolServerRegistry, selectToolServers } = requireCjs(
 );
 const { routeLinkPath } = requireCjs(path.join(outDir, "server", "route-link.js"));
 const { WorkerHealthTracker } = requireCjs(path.join(outDir, "server", "telemetry.js"));
+const { judgeWorkerTurn } = requireCjs(path.join(outDir, "server", "worker-report.js"));
 
 const baseSettings = () => ({
   enabled: true,
@@ -95,6 +96,9 @@ const CATALOG = {
     "claude-opus-5-6": ["low", "medium", "high", "xhigh", "max"],
     "claude-sonnet-5-6": ["low", "medium", "high", "xhigh", "max"],
     "claude-haiku-5-5": ["off", "low", "medium", "high", "xhigh", "max"],
+  },
+  codex: {
+    "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
   },
 };
 
@@ -386,7 +390,7 @@ test("9. 성공 응답에 structuredContent.nextSteps 필수 후속 안내가 �
   assert.equal(result.nextSteps.length, 3);
   assert.match(result.nextSteps[0], /title/);
   assert.match(result.nextSteps[0], /initialPrompt/);
-  assert.match(result.nextSteps[1], /agent executor error/);
+  assert.match(result.nextSteps[1], /오류 문구뿐이면 실패/);
   assert.match(result.nextSteps[1], /retryOf에 "rt_009"/);
   // 2026-12-27 Gemini 지갑 소진 때 실제로 돌아온 문구
   assert.match(result.nextSteps[1], /AI credits balance is too low/);
@@ -1146,7 +1150,7 @@ test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 �
     assert.equal(autoOut.recommendations.length, DEFAULT_CATEGORIES.length);
     assert.equal(autoOut.distinctPoolCount, 4);
 
-    // 2) agent.open.before에서 3개 도구(배정·순위표·자동추천) 주입 확인
+    // 2) agent.open.before에서 3개 도구(맡기기·배정·순위표) 주입 확인
     const openHook = hooks.get("agent.open.before");
     const opened = await openHook(
       {
@@ -1167,7 +1171,8 @@ test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 �
     const toolNames = opened.tools.map((t) => t.name);
     assert.ok(toolNames.includes("resolve_orchestrator_route"));
     assert.ok(toolNames.includes("get_orchestrator_rankings"));
-    assert.ok(toolNames.includes("recommend_orchestrator_rankings"));
+    assert.ok(toolNames.includes("delegate_task"));
+    assert.ok(!toolNames.includes("recommend_orchestrator_rankings"));
 
     // 3) 페이지 2에 있는 GPU 워커를 놓치지 않고 gpu_busy로 차단하는지 확인
     const resolveTool = opened.tools.find((t) => t.name === "resolve_orchestrator_route");
@@ -1178,14 +1183,16 @@ test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 �
     assert.equal(gpuAttempt.isError, true);
     assert.equal(gpuAttempt.structuredContent.code, "gpu_busy");
 
-    // 4) recommend_orchestrator_rankings 에이전트 도구 동작 확인
-    const recTool = opened.tools.find((t) => t.name === "recommend_orchestrator_rankings");
-    const recOut = await recTool.execute(
-      { strategy: "balanced", category: "coding", maxCandidates: 3 },
-      { agent: { id: "ag_main", workspaceId: "wks_test" }, paseo: mockPaseo },
-    );
-    assert.equal(recOut.isError, undefined);
-    assert.match(recOut.text, /gpt-6\.3-astra/);
+    // 4) 순위표 조회는 한 작업만 짧게 볼 수 있고, 같은 내용을 두 번 싣지 않습니다.
+    const rankings = opened.tools.find((t) => t.name === "get_orchestrator_rankings");
+    const context = { agent: { id: "ag_main", workspaceId: "wks_test" }, paseo: mockPaseo };
+    const all = await rankings.execute({}, context);
+    assert.equal(all.structuredContent, undefined);
+    assert.ok(all.text.length < 5_000, `${all.text.length}자`);
+    const one = await rankings.execute({ category: "coding" }, context);
+    assert.match(one.text, /gpt-6\.3-astra/);
+    assert.doesNotMatch(one.text, /blender-3d/);
+    assert.equal((await rankings.execute({ category: "없는 작업" }, context)).isError, true);
   } finally {
     cleanup();
   }
@@ -1404,12 +1411,14 @@ test("29. 워커 세션에 도구를 붙이고, retryOf와 작성자 추적이 �
     const first = await call({ category: "coding" });
     const second = await call({ category: "coding", retryOf: first.structuredContent.routeId });
     const third = await call({ category: "coding", retryOf: second.structuredContent.routeId });
-    assert.deepEqual([first, second, third].map(provider), [
+    const fourth = await call({ category: "coding", retryOf: third.structuredContent.routeId });
+    assert.deepEqual([first, second, third, fourth].map(provider), [
       "claude/claude-opus-5-6",
       "antigravity/gemini-4-neon",
+      "codex/gpt-6.3-astra",
       "antigravity/claude-sonnet-5-5",
     ]);
-    const exhausted = await call({ category: "coding", retryOf: third.structuredContent.routeId });
+    const exhausted = await call({ category: "coding", retryOf: fourth.structuredContent.routeId });
     assert.equal(exhausted.structuredContent.code, "all_candidates_unavailable");
 
     const foreign = await call({ category: "coding", retryOf: first.structuredContent.routeId }, "other");
@@ -1424,7 +1433,7 @@ test("29. 워커 세션에 도구를 붙이고, retryOf와 작성자 추적이 �
       retryOf: first.structuredContent.routeId,
       failedQuotaPools: ["gemini"],
     });
-    assert.equal(provider(quotaRetry), "antigravity/claude-sonnet-5-5");
+    assert.equal(provider(quotaRetry), "codex/gpt-6.3-astra");
     const afterQuota = await call({ category: "coding", retryOf: quotaRetry.structuredContent.routeId });
     assert.match(JSON.stringify(afterQuota.structuredContent.skipped), /쿼터 풀\(gemini\) 소진/);
 
@@ -1566,7 +1575,7 @@ test("31. 연속 실패한 모델은 쉬게 하되, 한도가 없는 모델로 �
     nowMs,
   });
   assert.equal(review.createAgentArgs.provider, "claude/claude-opus-5-6");
-  assert.deepEqual(review.skipped.map((entry) => entry.rank).sort(), [1, 3]);
+  assert.deepEqual(review.skipped.map((entry) => entry.rank).sort(), [1, 3, 4]);
 
   tracker.recordTurnOutcome("w1", { kind: "completed" }, nowMs);
   assert.deepEqual(tracker.getUnhealthyModels(nowMs), {});
@@ -1576,7 +1585,7 @@ test("32. 검수·탐색 작업에는 읽기 전용 지시만 붙고, 새 카테
   for (const id of ["code-review", "code-explore"]) {
     const { briefPrefix, nextSteps } = route(id);
     assert.match(briefPrefix, /읽기 전용/);
-    assert.doesNotMatch(briefPrefix, /고친 뒤 다시 확인|마지막 줄 형식/);
+    assert.doesNotMatch(briefPrefix, /고친 뒤 다시 확인|첫 줄 형식/);
     assert.doesNotMatch(nextSteps.join(), /"검증:" 줄/);
   }
   const infer = (label, description = "") =>
@@ -1637,7 +1646,7 @@ test("33. 다른 플러그인도 배정 연결로 같은 한도·최근 실패·
     const coding = await route("coding");
     assert.equal(model(coding), "claude/claude-opus-5-6");
     assert.match(coding.rules.join(), /결과 확인/);
-    assert.doesNotMatch(coding.rules.join(), /마지막 줄 형식|ORCHESTRA_WORKER/);
+    assert.doesNotMatch(coding.rules.join(), /첫 줄 형식|ORCHESTRA_WORKER/);
     assert.equal((await route("coding", { callerAgentId: "off" })).status, "inactive");
     assert.equal((await route("없는 유형")).status, "inactive");
     assert.equal((await ask("{")).status, "inactive");
@@ -1661,7 +1670,7 @@ test("33. 다른 플러그인도 배정 연결로 같은 한도·최근 실패·
     for (let count = 0; count < 3; count += 1) {
       const { routeId, ...assigned } = await route("coding");
       assert.equal(model(assigned), "claude/claude-opus-5-6");
-      await ask({ type: "release", routeId, error: "Unknown model ID" });
+      await ask({ type: "release", routeId, error: "spawn failed" });
     }
     assert.equal(model(await route("coding")), "antigravity/gemini-4-neon");
 
@@ -1710,4 +1719,226 @@ test("33. 다른 플러그인도 배정 연결로 같은 한도·최근 실패·
   } finally {
     cleanup();
   }
+});
+
+test("34. 답변 내용까지 읽어 오류·빈 응답·검증 실패를 완료와 구분한다", () => {
+  const done = { kind: "completed" };
+  const say = (...texts) => texts.map((text) => ({ type: "assistant_message", text }));
+  const judge = (items, verification = "code", outcome = done) => judgeWorkerTurn(outcome, items, verification);
+
+  // 2026-12-30 Gemini Carbon이 멈췄을 때 완료로 알려진 답변
+  const crashed = judge(say("조사 중입니다.", "⚠ NOT_FOUND (code 404): Requested entity was not found."));
+  assert.equal(crashed.verdict.kind, "failed");
+  assert.match(crashed.text, /조사 중입니다/);
+  assert.equal(judge(say("서버가 NOT_FOUND (code 404)를 돌려주는 문제를 고쳤습니다.")).verdict.kind, "completed");
+  assert.equal(judge([{ type: "tool_call" }]).verdict.kind, "failed");
+  assert.equal(judge([{ type: "error", message: "stream closed" }]).verdict.error.message, "stream closed");
+  assert.equal(judge([], "code", { kind: "canceled" }).verdict.kind, "canceled");
+  assert.match(judge(say("일부 진행"), "code", { kind: "failed", error: { message: "x" } }).verdict.error.message, /x/);
+
+  // 답변을 읽지 못한 것은 실패의 근거가 아닙니다.
+  assert.equal(judge([]).verdict.kind, "completed");
+
+  assert.equal(judge(say("검증: 통과 — npm test 36개")).verdict.note, "검증 통과 — npm test 36개");
+  for (const line of ["검증: 실패 — 2개 실패", "**검증: 미실시** — 도구 꺼짐", "- 검증： 실패"]) {
+    assert.equal(judge(say(`${line}\n\n상세`)).verdict.kind, "unverified", line);
+  }
+  assert.match(judge(say("끝났습니다.")).verdict.note, /검증 결과를 적지 않았습니다/);
+  assert.match(judge(say("검증: 통과 | 실패 | 미실시")).verdict.note, /적지 않았습니다/);
+  assert.equal(judge(say("지적 사항 없음"), "audit").verdict.note, "완료");
+  const trailing = judge(say("준비", "검증: 실패 — 원인", "정리도 마쳤습니다."));
+  assert.equal(trailing.verdict.kind, "unverified");
+  assert.equal(trailing.text, "검증: 실패 — 원인\n\n정리도 마쳤습니다.");
+});
+
+test("35. 거부된 모델은 바로 쉬고, 한도 소진은 같은 지갑 전체에 적용된다", () => {
+  const t0 = Date.parse("2026-12-30T10:00:00Z");
+  const opus = "claude/claude-opus-5-6";
+  const pools = (tracker, at = t0) => Object.keys(tracker.getRestingPools(at));
+
+  for (const error of ["Unknown model ID: gemini-4-neon", "⚠ NOT_FOUND (code 404): Requested entity was not found."]) {
+    const tracker = new WorkerHealthTracker();
+    tracker.recordFailure("antigravity/gemini-4-neon", error, t0);
+    assert.deepEqual(Object.keys(tracker.getUnhealthyModels(t0)), ["antigravity/gemini-4-neon"]);
+    assert.deepEqual(pools(tracker), []);
+  }
+
+  const tracker = new WorkerHealthTracker();
+  tracker.registerWorker("old", opus);
+  tracker.registerWorker("new", opus);
+  tracker.startTurn("old", t0 - 1000);
+  tracker.recordFailure(opus, "usage limit reached", t0);
+  assert.deepEqual(pools(tracker), ["claude"]);
+  const restingPools = tracker.getRestingPools(t0);
+  assert.equal(route("translate", { restingPools, nowMs: t0 }).createAgentArgs.provider, "antigravity/gemini-4-neon");
+  const off = { ...baseSettings(), autoCircuitBreaker: false };
+  assert.equal(route("translate", { settings: off, restingPools, nowMs: t0 }).rank, 1);
+
+  // 한도가 떨어지기 전에 시작한 턴이 끝나도 지갑은 계속 쉽니다.
+  tracker.recordTurnOutcome("old", { kind: "completed" }, t0 + 1000);
+  assert.deepEqual(pools(tracker), ["claude"]);
+  tracker.startTurn("new", t0 + 2000);
+  tracker.recordTurnOutcome("new", { kind: "completed" }, t0 + 3000);
+  assert.deepEqual(pools(tracker), []);
+
+  for (const [model, error] of [["claude/claude-fable-5-2", "usage limit reached"], [opus, "429 too many requests"]]) {
+    const single = new WorkerHealthTracker();
+    single.recordFailure(model, error, t0);
+    assert.deepEqual([Object.keys(single.getUnhealthyModels(t0)), pools(single)], [[model], []]);
+  }
+
+  // 검증 미통과는 모델 장애로 보지 않습니다.
+  tracker.registerWorker("w", "codex/gpt-6.3-astra");
+  for (let count = 0; count < 4; count += 1) {
+    tracker.recordTurnOutcome("w", { kind: "unverified" }, t0);
+  }
+  assert.deepEqual(tracker.getUnhealthyModels(t0), {});
+  assert.equal(tracker.getSnapshots(t0).find((h) => h.providerModel.startsWith("codex")).unverifiedCount, 4);
+});
+
+test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들고, 판정과 보고를 메인에 보낸다", async () => {
+  const hooks = new Map();
+  const cleanup = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", revision: "r", values: baseSettings() }),
+      subscribe: () => () => {},
+    }),
+    handle: () => {},
+    addHook: (name, handler) => hooks.set(name, handler),
+  });
+  const main = { id: "main", provider: "claude", workspaceId: "wks_test", cwd: "C:/work", parentAgentId: null };
+  const agents = new Map([["main", { provider: "claude", model: "claude-opus-5-6", labels: {} }]]);
+  const created = [];
+  const sent = [];
+  let entries = [];
+  let createError = (options) =>
+    options.config.provider === "claude/claude-opus-5-6" ? new Error("Unknown model ID") : null;
+  let landsAnyway = false;
+  const paseo = {
+    providers: {
+      snapshot: async () => ({ entries: FULL_HOST_PROVIDERS }),
+      listUsage: async () => ({ fetchedAt: "2026-12-30T03:00:00Z", providers: [] }),
+    },
+    agents: {
+      list: async () => ({ entries: [], pageInfo: { hasMore: false } }),
+      create: async (options) => {
+        const error = createError(options);
+        if (!error || landsAnyway) {
+          const [provider, model] = options.config.provider.split("/");
+          agents.set(options.agentId, { provider, model, labels: options.labels, status: "running" });
+          created.push(options);
+        }
+        if (error) throw error;
+      },
+      ref: (id) => ({
+        refresh: async () => (agents.has(id) ? { agent: agents.get(id) } : null),
+        send: async (text, options) => sent.push({ id, text, options }),
+        timeline: { refetch: async () => ({ entries }), append: async () => {} },
+      }),
+    },
+  };
+  const end = (id, text, { outcome = { kind: "completed" }, parentAgentId = "main" } = {}) => {
+    entries = [
+      { turnId: "old", item: { type: "assistant_message", text: "검증: 통과 — 이전 턴" } },
+      { turnId: "t1", item: { type: "assistant_message", text } },
+    ];
+    return hooks.get("agent.turn.after")(
+      { agent: { id, title: "로그인 수정", parentAgentId }, turnId: "t1", outcome },
+      { paseo },
+    );
+  };
+
+  try {
+    const opened = await hooks.get("agent.open.before")(
+      {
+        request: {
+          purpose: "interactive", reason: "create", agentId: "main", workspaceId: "wks_test", provider: "claude",
+          background: false, labels: {}, capabilities: { tools: true, appendSystemPrompt: true }, tools: [],
+        },
+      },
+      { paseo },
+    );
+    assert.match(opened.appendSystemPrompt.join(), /delegate_task/);
+    const tool = opened.tools.find((t) => t.name === "delegate_task");
+    const delegate = (input) =>
+      tool.execute(
+        tool.input.parse({ category: "coding", title: "로그인 수정", instructions: "C:/work/login.ts를 고치세요.", ...input }),
+        { agent: main, paseo, signal: new AbortController().signal },
+      );
+
+    const first = await delegate();
+    assert.equal(first.structuredContent.providerModel, "antigravity/gemini-4-neon");
+    assert.match(first.text, /claude\/claude-opus-5-6: Unknown model ID/);
+    const [worker] = created;
+    assert.deepEqual([worker.parent, worker.cwd, worker.config.modeId], ["main", "C:/work", "full-access"]);
+    assert.match(worker.prompt, /^\[ORCHESTRA_WORKER\][\s\S]*첫 줄 형식[\s\S]*login\.ts를 고치세요\.$/);
+
+    // 거부된 모델은 다음 작업에서도 바로 건너뜁니다.
+    const second = await delegate();
+    assert.equal(second.structuredContent.providerModel, "antigravity/gemini-4-neon");
+    assert.match(second.text, /쉬는 중: Unknown model ID/);
+    assert.deepEqual(second.structuredContent.refusals, []);
+
+    await end(worker.agentId, "검증: 통과 — npm test\n고쳤습니다.");
+    assert.deepEqual([sent[0].id, sent[0].options], ["main", { activeTurnBehavior: "queue" }]);
+    assert.match(sent[0].text, /판정: 검증 통과 — npm test[\s\S]*고쳤습니다\./);
+    assert.doesNotMatch(sent[0].text, /이전 턴/);
+
+    await end(worker.agentId, "⚠ NOT_FOUND (code 404): Requested entity was not found.");
+    assert.match(sent[1].text, /판정: 실패 — ⚠ NOT_FOUND/);
+    const routeId = /retryOf "(rt_\w+)"/.exec(sent[1].text)[1];
+    assert.equal(routeId, first.structuredContent.routeId);
+    assert.equal((await delegate({ retryOf: routeId })).structuredContent.providerModel, "codex/gpt-6.3-astra");
+
+    // 응답만 늦은 생성은 같은 작업을 다시 맡기지 않습니다.
+    const before = created.length;
+    createError = () => new Error("request timed out");
+    landsAnyway = true;
+    assert.equal((await delegate()).isError, undefined);
+    assert.equal(created.length, before + 1);
+
+    // 모두 거부되면 이유를 모아 알립니다.
+    landsAnyway = false;
+    const refused = await delegate({ category: "git" });
+    assert.equal(refused.isError, true);
+    assert.equal(refused.text.match(/request timed out/g).length >= 3, true);
+
+    // create_agent로 만든 작업자는 완료로 잘못 알려진 오류만 바로잡고, Studio 작업자는 건드리지 않습니다.
+    const count = sent.length;
+    const role = { "orchestra.role": "worker", "orchestra.category": "coding" };
+    agents.set("direct", { provider: "antigravity", model: "gemini-helium", labels: role });
+    agents.set("studio", { provider: "antigravity", model: "gemini-helium", labels: { ...role, "studio.role": "worker" } });
+    agents.set("other", { provider: "claude", model: "claude-opus-5-6", labels: {} });
+    await end("direct", "검증: 통과 — 확인");
+    await end("studio", "⚠ INTERNAL (code 500): x");
+    await end("other", "⚠ INTERNAL (code 500): x");
+    assert.equal(sent.length, count);
+    await end("direct", "⚠ INTERNAL (code 500): x");
+    assert.equal(sent.length, count + 1);
+
+    await hooks.get("agent.permission.before")(
+      { agent: { id: worker.agentId, title: "로그인 수정", parentAgentId: "main" }, request: { name: "Bash" } },
+      { paseo },
+    );
+    assert.match(sent.at(-1).text, /승인이나 답을 기다리며/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("37. v6은 기본 순위를 그대로 쓰던 작업만 새 순위로 옮긴다", () => {
+  const pick = (id) => DEFAULT_CATEGORIES.find((c) => c.id === id);
+  const [helium, haiku, sonnet] = pick("git").candidates;
+  assert.equal(helium.model, "gemini-helium");
+  const oldGit = { ...pick("git"), candidates: [haiku, helium, sonnet] };
+  const customFiles = { ...pick("file-ops"), candidates: [haiku, sonnet] };
+  const withoutCodex = (id) => ({ ...pick(id), candidates: pick(id).candidates.filter((c) => c.provider !== "codex") });
+  const v5 = { ...baseSettings(), categories: [oldGit, customFiles, withoutCodex("coding"), withoutCodex("ui-web")] };
+  const [git, files, coding, web] = migrateOrchestratorSettings(v5, 5).categories;
+  assert.deepEqual(git.candidates, pick("git").candidates);
+  assert.deepEqual(files.candidates, customFiles.candidates);
+  assert.deepEqual(coding.candidates.map((c) => c.provider), ["claude", "antigravity", "codex", "antigravity"]);
+  assert.deepEqual(web.candidates, pick("ui-web").candidates);
+  // 새 순위를 받은 뒤 사용자가 되돌린 값은 다시 바꾸지 않습니다.
+  assert.deepEqual(migrateOrchestratorSettings(v5, 6).categories[0].candidates, oldGit.candidates);
 });

@@ -559,6 +559,14 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
     }));
   };
 
+  const describeWorkspace = (id: string): string => {
+    const found = catalog?.enabledWorkspaces.find((workspace) => workspace.id === id);
+    if (!found) {
+      return catalogQuery.isFetching ? "이름을 불러오는 중" : "이름을 확인하지 못한 워크스페이스";
+    }
+    return found.name ?? "보관됐거나 찾을 수 없는 워크스페이스";
+  };
+
   const handleResetHealth = async (providerModel?: string) => {
     try {
       await resetHealth({ providerModel });
@@ -962,8 +970,8 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
             onValueChange={(next) => void saveNext({ ...values, delegationMode: next })}
           />
           <SettingsSwitch
-            label="연속 실패 모델 자동 우회"
-            hint="3번 연속 실패하거나 한도 오류가 난 모델을 잠시 쉬게 하고 다음 순위를 씁니다."
+            label="막힌 모델 자동 우회"
+            hint="실행이 거부되거나 3번 연속 실패한 모델은 30분, 한도 오류가 나면 같은 한도를 쓰는 모델을 모두 10분 쉬게 하고 다음 순위를 씁니다."
             value={values.autoCircuitBreaker}
             disabled={settings.saving}
             onValueChange={(next) => void saveNext({ ...values, autoCircuitBreaker: next })}
@@ -990,6 +998,28 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
           />
         </SettingsCard>
       </SettingsSection>
+
+      {!values.applyToAllWorkspaces && values.enabledWorkspaceIds.length > 0 ? (
+        <SettingsSection title={`켜진 워크스페이스 (${values.enabledWorkspaceIds.length})`}>
+          <SettingsCard>
+            {values.enabledWorkspaceIds.map((id) => (
+              <SettingsAction
+                key={id}
+                label={describeWorkspace(id)}
+                hint={id}
+                actionLabel="끄기"
+                disabled={settings.saving}
+                onPress={() =>
+                  void saveNext({
+                    ...values,
+                    enabledWorkspaceIds: values.enabledWorkspaceIds.filter((other) => other !== id),
+                  })
+                }
+              />
+            ))}
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
 
       <SettingsSection
         title="한도 지갑(Quota Pool) 캐시 현황"
@@ -1158,6 +1188,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
                     <Text style={styles.quotaTitle}>{health.providerModel}</Text>
                     <Text style={styles.poolCaption}>
                       성공 {health.successCount} · 실패 {health.failureCount}
+                      {health.unverifiedCount > 0 ? ` · 검증 미통과 ${health.unverifiedCount}` : ""}
                       {health.avgDurationMs !== null
                         ? ` · 평균 ${(health.avgDurationMs / 1000).toFixed(1)}초`
                         : ""}
