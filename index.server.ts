@@ -496,7 +496,7 @@ export default function contribute(server: PluginServerContext) {
         .optional()
         .describe("실패했거나 검증을 통과하지 못한 이전 배정의 routeId. 이미 시도한 모델을 자동으로 제외합니다."),
       authorModels: z
-        .array(z.string())
+        .array(z.string().trim().min(1))
         .optional()
         .describe(
           "검수 작업일 때, 검수할 결과물을 만든 provider/model 목록(예: antigravity/gemini-4-neon). 작성자와 다른 회사 모델을 먼저 배정합니다. 직접 만든 결과물이면 비워도 되고, 다른 모델에 맡긴 적이 있으면 꼭 적으세요.",

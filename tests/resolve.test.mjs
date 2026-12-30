@@ -1417,6 +1417,10 @@ test("29. 워커 세션에 도구를 붙이고, retryOf와 작성자 추적이 �
 
     // 화면 작업을 맡긴 적이 있으면 작성자를 추측하지 않고 되묻습니다.
     await call({ category: "ui-web" }, "delegator");
+    assert.equal(
+      tool.input.safeParse({ category: "code-review", taskSummary: "x", authorModels: [" "] }).success,
+      false,
+    );
     const unclear = await call({ category: "code-review" }, "delegator");
     assert.equal(unclear.isError, true);
     assert.match(unclear.text, /authorModels[\s\S]*claude\/claude-opus-5-6/);
