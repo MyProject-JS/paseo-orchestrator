@@ -404,7 +404,12 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
   const authorVendors = new Set(
     category.crossVendorReview ? (input.authorModels ?? []).map(vendorOf) : [],
   );
-  const rankedCandidates = category.candidates.map((candidate, index) => ({
+  const trimmedCandidates = category.candidates.map((candidate) => ({
+    ...candidate,
+    provider: candidate.provider.trim(),
+    model: candidate.model.trim(),
+  }));
+  const rankedCandidates = trimmedCandidates.map((candidate, index) => ({
     candidate,
     rank: index + 1,
     providerModel: `${candidate.provider}/${candidate.model}`,

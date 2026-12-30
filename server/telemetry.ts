@@ -37,14 +37,23 @@ const MODEL_REFUSED_PATTERN =
   /unknown model|model\b[^\n]{0,80}\b(?:not (?:found|available|supported)|does not exist)|not_found \(code 404\)/i;
 
 /** 같은 지갑의 다른 모델도 쓸 수 없게 된 오류라면 그 지갑을 돌려줍니다. */
-export function exhaustedPoolOf(providerModel: string, message: string): ResolvedQuotaPool | null {
-  const pool = poolOf(providerModel);
+export function exhaustedPoolOf(
+  providerModel: string,
+  message: string,
+  pool: ResolvedQuotaPool = inferPool(providerModel),
+): ResolvedQuotaPool | null {
   // Fable은 전용 주간 한도가 따로 있어 같은 지갑의 다른 모델까지 막지 않습니다.
   const ownLimit = providerModel.toLowerCase().includes("fable");
   return POOL_EXHAUSTED_PATTERN.test(message) && pool !== "other" && !ownLimit ? pool : null;
 }
 
-function poolOf(providerModel: string): ResolvedQuotaPool {
+/** 다시 시도해도 이 모델로는 시작할 수 없다는 뜻이 분명한 오류인지 확인합니다. */
+export const isModelRefusal = (message: string) =>
+  MODEL_REFUSED_PATTERN.test(message) ||
+  POOL_EXHAUSTED_PATTERN.test(message) ||
+  RATE_LIMIT_PATTERN.test(message);
+
+function inferPool(providerModel: string): ResolvedQuotaPool {
   const [provider = "", model = ""] = providerModel.split(/\/(.*)/);
   return inferQuotaPool(provider, model);
 }
@@ -58,6 +67,8 @@ export class WorkerHealthTracker {
     ResolvedQuotaPool,
     { sinceMs: number; untilMs: number; lastError: string }
   >();
+  // 사용자가 후보에 직접 지정한 지갑이 있을 수 있어 배정할 때 쓴 지갑을 기억합니다.
+  private readonly pools = new Map<string, ResolvedQuotaPool>();
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
 
@@ -69,6 +80,14 @@ export class WorkerHealthTracker {
   /** 이미 추적 등록된 워커인지 확인합니다. */
   hasWorker(agentId: string): boolean {
     return this.workers.has(agentId);
+  }
+
+  setPool(providerModel: string, pool: ResolvedQuotaPool): void {
+    this.pools.set(providerModel, pool);
+  }
+
+  poolOf(providerModel: string): ResolvedQuotaPool {
+    return this.pools.get(providerModel) ?? inferPool(providerModel);
   }
 
   modelOf(agentId: string): string | undefined {
@@ -130,7 +149,7 @@ export class WorkerHealthTracker {
     if (startedAfter(entry.restedAtMs ?? 0)) {
       entry.cooldownUntilMs = null;
     }
-    const pool = poolOf(providerModel);
+    const pool = this.poolOf(providerModel);
     const resting = this.restingPools.get(pool);
     if (resting && startedAfter(resting.sinceMs)) {
       this.restingPools.delete(pool);
@@ -152,7 +171,7 @@ export class WorkerHealthTracker {
     };
     if (POOL_EXHAUSTED_PATTERN.test(message) || RATE_LIMIT_PATTERN.test(message)) {
       rest(QUOTA_ERROR_COOLDOWN_MS);
-      const pool = exhaustedPoolOf(providerModel, message);
+      const pool = exhaustedPoolOf(providerModel, message, this.poolOf(providerModel));
       if (pool) {
         this.restingPools.set(pool, { sinceMs: nowMs, untilMs: nowMs + QUOTA_ERROR_COOLDOWN_MS, lastError });
       }
@@ -193,7 +212,7 @@ export class WorkerHealthTracker {
     for (const [providerModel, entry] of this.stats.entries()) {
       const restUntilMs = Math.max(
         entry.cooldownUntilMs ?? 0,
-        this.restingPools.get(poolOf(providerModel))?.untilMs ?? 0,
+        this.restingPools.get(this.poolOf(providerModel))?.untilMs ?? 0,
       );
       const activeCooldown = restUntilMs > nowMs ? new Date(restUntilMs).toISOString() : null;
       list.push({
@@ -225,7 +244,7 @@ export class WorkerHealthTracker {
   /** 특정 모델 또는 전체 서킷 브레이커·실행 통계를 초기화합니다. */
   reset(providerModel?: string): void {
     if (providerModel) {
-      this.restingPools.delete(poolOf(providerModel));
+      this.restingPools.delete(this.poolOf(providerModel));
       const key = providerModel.toLowerCase();
       for (const existingKey of this.stats.keys()) {
         if (existingKey.toLowerCase() === key) {

@@ -316,6 +316,8 @@ export default function contribute(server: PluginServerContext) {
       excludedCandidates: string[];
       failedQuotaPools: string[];
       authorModels?: string[];
+      /** 작업자가 만들어졌는지 확인하지 못한 배정 */
+      uncertain?: boolean;
     }
   >();
 
@@ -359,7 +361,10 @@ export default function contribute(server: PluginServerContext) {
   const findDelegatedAuthors = (callerAgentId: string): string[] => [
     ...new Set(
       [...recentRoutes.values()]
-        .filter((route) => route.callerAgentId === callerAgentId && route.producesReviewableWork)
+        .filter(
+          (route) =>
+            route.callerAgentId === callerAgentId && route.producesReviewableWork && !route.uncertain,
+        )
         .map((route) => route.providerModel),
     ),
   ];
@@ -635,7 +640,7 @@ export default function contribute(server: PluginServerContext) {
       }
     }
 
-    if (input.retryOf) {
+    if (input.retryOf && !pendingReservations.get(input.retryOf)?.managed) {
       pendingReservations.delete(input.retryOf);
     }
     const isRetryCall =
@@ -759,6 +764,7 @@ export default function contribute(server: PluginServerContext) {
         recentRoutes.delete(oldestKey);
       }
     }
+    healthTracker.setPool(result.createAgentArgs.provider, result.quotaPool);
     recentRoutes.set(routeId, {
       callerAgentId: agent.id,
       categoryLabel: result.category.label,
@@ -795,6 +801,12 @@ export default function contribute(server: PluginServerContext) {
       delegateTask(input, context, {
         assign: (routeInput) => assignRoute(routeInput, context, { releaseOwn: false }),
         release: releaseRoute,
+        markUncertain: (routeId) => {
+          const reservation = pendingReservations.get(routeId);
+          const route = recentRoutes.get(routeId);
+          if (reservation) reservation.managed = false;
+          if (route) route.uncertain = true;
+        },
       }),
   });
 
@@ -918,7 +930,7 @@ export default function contribute(server: PluginServerContext) {
     }
     const caller = (await hostPaseo.agents.ref(request.callerAgentId).refresh())?.agent;
     const failedQuotaPools = request.failures.flatMap(
-      ({ model, error }) => exhaustedPoolOf(model, error) ?? [],
+      ({ model, error }) => exhaustedPoolOf(model, error, healthTracker.poolOf(model)) ?? [],
     );
     const assigned = await assignRoute(
       {
@@ -971,7 +983,7 @@ export default function contribute(server: PluginServerContext) {
       if (isWorkerLabel) {
         knownWorkerIds.add(request.agentId);
         const oldest = workerLabels.keys().next().value;
-        if (workerLabels.size >= 300 && oldest) {
+        if (oldest && workerLabels.size >= 300 && !workerLabels.has(request.agentId)) {
           workerLabels.delete(oldest);
         }
         workerLabels.set(request.agentId, request.labels);
@@ -1087,6 +1099,11 @@ export default function contribute(server: PluginServerContext) {
       const reservation = routeId ? pendingReservations.get(routeId) : undefined;
       if (reservation) {
         reservation.created = { agentId: agent.id, at: Date.now() };
+        reservation.managed = false;
+      }
+      const createdRoute = routeId ? recentRoutes.get(routeId) : undefined;
+      if (createdRoute) {
+        createdRoute.uncertain = false;
       }
 
       const parentId = agent.parentAgentId ?? labels["paseo.parent-agent-id"];

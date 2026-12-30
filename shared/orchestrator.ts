@@ -26,8 +26,8 @@ export type ResolvedQuotaPool = Exclude<QuotaPool, "auto">;
 
 /** 단일 모델 후보 설정 스키마. */
 export const candidateSchema = z.object({
-  provider: z.string().trim().min(1),
-  model: z.string().trim().min(1),
+  provider: z.string().min(1),
+  model: z.string().min(1),
   modeId: z.string().min(1),
   thinkingOptionId: z.string().optional(),
   quotaPool: quotaPoolSchema.default("auto"),
