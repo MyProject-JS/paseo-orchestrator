@@ -6,6 +6,7 @@ import {
   type AutoRankStrategy,
   type OrchestratorCandidate,
   type ResolvedQuotaPool,
+  type VerificationKind,
 } from "./orchestrator";
 
 /** 자동 추천 엔진에 전달하는 단일 모델 메타데이터. */
@@ -709,7 +710,7 @@ export function inferCategoryArchetype(category: AutoRankCategoryInput): Archety
     .join(" ")
     .toLowerCase();
 
-  if (/(리뷰|검수|검토|보안|review|audit|security)/.test(text) && !/(이미지|그림|사진|시각|vision)/.test(text)) {
+  if (/(리뷰|검수|검토|보안|review|audit|security)/.test(text) && !/(이미지|그림|사진|시각|vision|3d|블렌더|blender|메시|모델링|영상|스프라이트)/.test(text)) {
     return ARCHETYPES["code-review"]!;
   }
   if (/(ocr|스크린샷|캡처|글자 읽기|글자 인식|screenshot)/.test(text)) {
@@ -767,6 +768,29 @@ export function inferCategoryArchetype(category: AutoRankCategoryInput): Archety
   return ARCHETYPES["quick-edit"]!;
 }
 
+/** 새 카테고리의 이름·설명으로 완료 전 확인 방식을 추정합니다. */
+export function inferVerification(category: AutoRankCategoryInput): VerificationKind {
+  switch (inferCategoryArchetype(category).id) {
+    case "code-review":
+      return "audit";
+    case "web-search":
+    case "deep-research":
+      return "sources";
+    case "coding":
+      return "code";
+    case "ui-web":
+    case "documents":
+    case "visual-create":
+    case "visual-complex":
+    case "motion-vtuber":
+      return "visual";
+    default:
+      return "none";
+  }
+}
+
+const COOLDOWN_PENALTY = 22;
+
 /**
  * 전략(균형/성능/절약)을 반영해 모델의 카테고리 적합 점수를 계산합니다.
  */
@@ -775,6 +799,7 @@ function scoreModelForArchetype(
   archetype: ArchetypeSpec,
   strategy: AutoRankStrategy,
   codingTopVendor?: string,
+  unhealthyModels?: ReadonlySet<string>,
 ): number {
   let weightedSum = 0;
   let totalWeight = 0;
@@ -821,6 +846,10 @@ function scoreModelForArchetype(
   // 코드 검수처럼 교차 검토가 필요한 작업은 구현 1순위와 다른 회사 모델에 가산점을 줍니다.
   if (archetype.preferCrossVendorFromCoding && codingTopVendor && model.vendor !== codingTopVendor) {
     score += 7.5;
+  }
+
+  if (unhealthyModels?.has(`${model.provider}/${model.model}`.toLowerCase())) {
+    score -= COOLDOWN_PENALTY;
   }
 
   return score;
@@ -929,6 +958,7 @@ export function recommendCategoryRankings(input: {
   categories: readonly AutoRankCategoryInput[];
   strategy?: AutoRankStrategy;
   maxCandidates?: number;
+  unhealthyModels?: ReadonlySet<string>;
   generatedAt?: string;
 }): AutoRankResult {
   const strategy: AutoRankStrategy = input.strategy ?? "balanced";
@@ -942,8 +972,8 @@ export function recommendCategoryRankings(input: {
   const codingArchetype = ARCHETYPES.coding!;
   const sortedForCoding = [...models].sort((a, b) => {
     const diff =
-      scoreModelForArchetype(b, codingArchetype, strategy) -
-      scoreModelForArchetype(a, codingArchetype, strategy);
+      scoreModelForArchetype(b, codingArchetype, strategy, undefined, input.unhealthyModels) -
+      scoreModelForArchetype(a, codingArchetype, strategy, undefined, input.unhealthyModels);
     if (Math.abs(diff) > 0.001) return diff;
     return `${a.provider}/${a.model}`.localeCompare(`${b.provider}/${b.model}`);
   });
@@ -954,7 +984,13 @@ export function recommendCategoryRankings(input: {
     const ranked = [...models]
       .map((model) => ({
         model,
-        score: scoreModelForArchetype(model, archetype, strategy, codingTopVendor),
+        score: scoreModelForArchetype(
+          model,
+          archetype,
+          strategy,
+          codingTopVendor,
+          input.unhealthyModels,
+        ),
       }))
       .sort((a, b) => {
         if (Math.abs(b.score - a.score) > 0.001) {

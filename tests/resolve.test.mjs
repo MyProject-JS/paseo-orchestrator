@@ -53,6 +53,7 @@ const {
 );
 const {
   inferCategoryArchetype,
+  inferVerification,
   isBlockedWorkerModel,
   recommendCategoryRankings,
 } = requireCjs(path.join(outDir, "shared", "auto-rank.js"));
@@ -62,9 +63,12 @@ const { matchCategory, resolveCandidateForCategory } = requireCjs(
 const { loadToolServerRegistry, selectToolServers } = requireCjs(
   path.join(outDir, "server", "tool-servers.js"),
 );
+const { WorkerHealthTracker } = requireCjs(path.join(outDir, "server", "telemetry.js"));
 
 const baseSettings = () => ({
   enabled: true,
+  delegationMode: "active",
+  autoCircuitBreaker: true,
   applyToAllWorkspaces: false,
   enabledWorkspaceIds: ["wks_test"],
   minSessionRemainingPct: 10,
@@ -1247,7 +1251,7 @@ test("26. 결과 확인 방식에 맞는 지시와 후속 절차가 붙고, 필�
   assert.doesNotMatch(route("git").briefPrefix, /검증:/);
 });
 
-test("27. v3 설정은 사용자가 고친 순위를 보존하면서 도구·검증 기본값만 채운다", () => {
+test("27. v3·v4 설정은 사용자가 고친 순위를 보존하면서 도구·검증 기본값만 채운다", () => {
   const candidates = [DEFAULT_CATEGORIES[0].candidates[0]];
   const legacy = (id) => ({ id, label: id, candidates });
   const v3 = { ...baseSettings(), categories: [legacy("blender-3d"), legacy("custom-x")] };
@@ -1257,9 +1261,26 @@ test("27. v3 설정은 사용자가 고친 순위를 보존하면서 도구·검
   assert.equal(blender.verification, "visual");
   assert.deepEqual([custom.toolServers, custom.verification], [[], "none"]);
 
-  // v4에서 사용자가 끈 값은 되살리지 않습니다.
-  const v4 = { ...v3, categories: [{ ...blender, toolServers: [], verification: "none" }] };
-  assert.deepEqual(migrateOrchestratorSettings(v4, 4).categories[0].toolServers, []);
+  // v4 문서의 위임 설정은 보존하고, 없어진 필드는 버립니다.
+  const v4 = {
+    ...v3,
+    delegationMode: "manual",
+    autoCircuitBreaker: false,
+    mcpRegistry: [],
+    categories: [{ ...legacy("code-review"), harnessProfile: "readonly-audit", mcpServerIds: [] }],
+  };
+  const fromV4 = migrateOrchestratorSettings(v4, 4);
+  assert.deepEqual(fromV4.enabledWorkspaceIds, ["wks_test"]);
+  assert.deepEqual([fromV4.delegationMode, fromV4.autoCircuitBreaker], ["manual", false]);
+  assert.equal("mcpRegistry" in fromV4, false);
+  assert.deepEqual(fromV4.categories[0].candidates, candidates);
+  assert.equal(fromV4.categories[0].verification, "audit");
+  assert.equal("harnessProfile" in fromV4.categories[0], false);
+
+  // v5에서 사용자가 끈 값은 되살리지 않습니다.
+  const v5 = { ...v3, categories: [{ ...blender, toolServers: [], verification: "none" }] };
+  const kept = migrateOrchestratorSettings(v5, 5).categories[0];
+  assert.deepEqual([kept.toolServers, kept.verification], [[], "none"]);
 });
 
 test("28. 하네스 설정을 읽어 도구 등록부를 만들고, 빈 파일·깨진 파일·꺼진 서버를 견딘다", async () => {
@@ -1295,12 +1316,17 @@ test("29. 워커 세션에 도구를 붙이고, retryOf와 작성자 추적이 �
   const savedEnv = { ...process.env };
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: "" });
 
+  const settings = baseSettings();
+  let settingsListener;
   const hooks = new Map();
   const rpcs = new Map();
   const cleanup = contribute({
     registerSettings: () => ({
-      read: async () => ({ status: "ready", revision: "r", values: baseSettings() }),
-      subscribe: () => () => {},
+      read: async () => ({ status: "ready", revision: "r", values: settings }),
+      subscribe: (listener) => {
+        settingsListener = listener;
+        return () => {};
+      },
     }),
     handle: (contract, handler) => rpcs.set(contract.name, handler),
     addHook: (name, handler) => hooks.set(name, handler),
@@ -1438,8 +1464,109 @@ test("29. 워커 세션에 도구를 붙이고, retryOf와 작성자 추적이 �
     assert.deepEqual(parallel.map((r) => r.structuredContent.ok).sort(), [false, true]);
     const solo = await call({ category: "code-review" }, "solo");
     assert.equal(provider(solo), "antigravity/gemini-4-neon");
+
+    // 실행 결과는 워커만 집계하고, 한도 오류가 난 모델은 다음 배정에서 쉽니다.
+    const failed = { kind: "failed", error: { message: "usage limit reached" } };
+    const endTurn = (id, outcome) => hooks.get("agent.turn.after")({ agent: { id }, outcome }, { paseo });
+    const readHealth = async () =>
+      (await rpcs.get("orchestrator.catalog")({}, { paseo })).workerHealth;
+    await endTurn("main", failed);
+    assert.deepEqual(await readHealth(), []);
+    await endTurn("w1", failed);
+    const [health] = await readHealth();
+    assert.equal(health.providerModel, "claude/claude-opus-5-6");
+    assert.ok(health.cooldownUntil);
+    assert.equal(provider(await call({ category: "coding" }, "after")), "antigravity/gemini-4-neon");
+    const reset = await rpcs.get("orchestrator.reset-health")({}, { paseo });
+    assert.deepEqual(reset.remaining, []);
+    assert.equal(provider(await call({ category: "coding" }, "after")), "claude/claude-opus-5-6");
+
+    const leadPrompt = async () => (await open({ agentId: "main" })).appendSystemPrompt.join();
+    assert.match(await leadPrompt(), /\[ORCHESTRATOR_LEAD\]/);
+    settings.delegationMode = "manual";
+    settingsListener({ status: "ready", revision: "r2", values: settings });
+    assert.doesNotMatch(await leadPrompt(), /ORCHESTRATOR_LEAD/);
   } finally {
     cleanup();
     process.env = savedEnv;
   }
+});
+
+test("30. 메인 모델과 배정 모델의 관계를 알리고, 검수에는 직접 처리하라고 권하지 않는다", () => {
+  const callerModel = "claude/claude-opus-5-6";
+  assert.equal(route("git", { callerModel }).delegationKind, "downshift");
+  assert.equal(route("search", { callerModel }).delegationKind, "cross-vendor");
+  assert.match(route("coding", { callerModel }).callerAdvice, /직접 처리/);
+  assert.equal(route("coding").delegationKind, "standard");
+
+  // 같은 앱에서 돌더라도 만든 회사가 다르면 교차로 봅니다.
+  const viaAntigravity = route("coding", {
+    callerModel: "antigravity/gemini-4-neon",
+    excludeCandidates: ["claude/claude-opus-5-6", "antigravity/gemini-4-neon"],
+  });
+  assert.equal(viaAntigravity.createAgentArgs.provider, "antigravity/claude-sonnet-5-5");
+  assert.notEqual(viaAntigravity.delegationKind, "standard");
+
+  const review = route("code-review", {
+    callerModel,
+    excludeCandidates: ["antigravity/gemini-4-neon"],
+  });
+  assert.equal(review.delegationKind, "same-model");
+  assert.equal(review.callerAdvice, undefined);
+});
+
+test("31. 연속 실패한 모델은 쉬게 하되, 한도가 없는 모델로 되돌아가거나 작업을 막지 않는다", () => {
+  const t0 = Date.parse("2026-12-30T10:00:00Z");
+  const neon = "antigravity/gemini-4-neon";
+  const crash = { kind: "failed", error: { message: "executor crash" } };
+  const tracker = new WorkerHealthTracker();
+  tracker.registerWorker("w1", neon);
+  tracker.startTurn("w1", t0);
+  tracker.recordTurnOutcome("w1", crash, t0 + 1000);
+  tracker.recordTurnOutcome("w1", { kind: "canceled" }, t0 + 1500);
+  tracker.recordTurnOutcome("w1", crash, t0 + 2000);
+  assert.deepEqual(tracker.getUnhealthyModels(t0 + 2000), {});
+  tracker.recordTurnOutcome("w1", crash, t0 + 3000);
+  assert.equal(tracker.getSnapshots(t0 + 3000)[0].avgDurationMs, 1000);
+
+  const nowMs = t0 + 4000;
+  const unhealthyModels = tracker.getUnhealthyModels(nowMs);
+  const rerouted = route("search", { unhealthyModels, nowMs });
+  assert.equal(rerouted.rank, 2);
+  assert.match(rerouted.skipped[0].reason, /쉬는 중: executor crash/);
+  const disabled = { ...baseSettings(), autoCircuitBreaker: false };
+  assert.equal(route("search", { settings: disabled, unhealthyModels, nowMs }).rank, 1);
+
+  const rest = { consecutiveFailures: 3, cooldownUntilMs: nowMs + 60_000 };
+  const allResting = Object.fromEntries(
+    DEFAULT_CATEGORIES.find((c) => c.id === "search").candidates.map((c) => [
+      `${c.provider}/${c.model}`,
+      rest,
+    ]),
+  );
+  const retried = route("search", { unhealthyModels: allResting, nowMs });
+  assert.equal(retried.rank, 1);
+  assert.match(retried.warnings.join(), /최근 실패한 모델/);
+  const drained = route("search", {
+    unhealthyModels: allResting,
+    failedQuotaPools: ["gemini"],
+    nowMs,
+  });
+  assert.equal(drained.rank, 2);
+
+  tracker.recordTurnOutcome("w1", { kind: "completed" }, nowMs);
+  assert.deepEqual(tracker.getUnhealthyModels(nowMs), {});
+});
+
+test("32. 검수·탐색 작업에는 읽기 전용 지시만 붙고, 새 카테고리는 확인 방식을 추정한다", () => {
+  for (const id of ["code-review", "code-explore"]) {
+    const { briefPrefix, nextSteps } = route(id);
+    assert.match(briefPrefix, /읽기 전용/);
+    assert.doesNotMatch(briefPrefix, /고친 뒤 다시 확인|마지막 줄 형식/);
+    assert.doesNotMatch(nextSteps.join(), /"검증:" 줄/);
+  }
+  const infer = (label, description = "") =>
+    inferVerification({ id: "custom", label, description, requiresLocalGpu: false });
+  assert.equal(infer("3D 출력 검수", "블렌더 메시 확인"), "visual");
+  assert.equal(infer("코드 리뷰", "변경 사항 검수"), "audit");
 });

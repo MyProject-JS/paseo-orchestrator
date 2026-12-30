@@ -124,6 +124,7 @@ function OrchestratorPopover({
   const values = settings.values;
   const activeHere = isOrchestratorActiveForWorkspace(values, workspaceId);
   const includedInWorkspaceList = values.enabledWorkspaceIds.includes(workspaceId);
+  const isActiveDelegation = values.delegationMode === "active";
 
   // 마스터 스위치(values.enabled)는 건드리지 않고 워크스페이스 목록만 토글합니다.
   const toggleWorkspace = async () => {
@@ -139,6 +140,27 @@ function OrchestratorPopover({
     );
     if (!ok) {
       toast.error("워크스페이스 설정 저장에 실패했습니다. 다시 시도해 주세요.");
+    }
+  };
+
+  const toggleDelegationMode = async () => {
+    const nextMode = isActiveDelegation ? "manual" : "active";
+    const ok = await settings.save(
+      {
+        ...values,
+        delegationMode: nextMode,
+      },
+      settings.revision,
+    );
+    if (ok) {
+      toast.show(
+        nextMode === "active"
+          ? "능동 자동 분배로 전환했습니다(새 대화·다시 열기 시 반영)."
+          : "수동 위임 모드로 전환했습니다(새 대화·다시 열기 시 반영).",
+        { variant: "success" },
+      );
+    } else {
+      toast.error("위임 방식 저장에 실패했습니다.");
     }
   };
 
@@ -171,6 +193,22 @@ function OrchestratorPopover({
               : includedInWorkspaceList
                 ? "이 워크스페이스 끄기"
                 : "이 워크스페이스 켜기"}
+          </Text>
+        </Pressable>
+      </View>
+
+      <View style={styles.header}>
+        <Text style={styles.hint}>
+          방식: {isActiveDelegation ? "능동 자동 분배" : "수동 위임"}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          disabled={settings.saving}
+          style={styles.toggleButtonMuted}
+          onPress={() => void toggleDelegationMode()}
+        >
+          <Text style={styles.toggleTextMuted}>
+            {isActiveDelegation ? "수동으로 전환" : "능동 분배 켜기"}
           </Text>
         </Pressable>
       </View>

@@ -34,8 +34,16 @@ export const candidateSchema = z.object({
 });
 export type OrchestratorCandidate = z.infer<typeof candidateSchema>;
 
-/** 워커가 완료 전에 결과를 스스로 확인하는 방식. */
-export const verificationSchema = z.enum(["none", "code", "visual", "sources"]);
+/**
+ * 메인 에이전트의 위임 방식.
+ * - "active": 메인 모델이 요청마다 직접 할 일과 맡길 일을 스스로 판단합니다.
+ * - "manual": 메인 모델이 위임하기로 했을 때만 순위표대로 배정합니다.
+ */
+export const delegationModeSchema = z.enum(["active", "manual"]);
+export type DelegationMode = z.infer<typeof delegationModeSchema>;
+
+/** 워커가 완료 전에 결과를 확인하는 방식. "audit"은 파일을 고치지 않고 근거만 보고합니다. */
+export const verificationSchema = z.enum(["none", "code", "visual", "sources", "audit"]);
 export type VerificationKind = z.infer<typeof verificationSchema>;
 
 /** 작업 카테고리 및 우선순위 후보 목록 스키마. */
@@ -275,6 +283,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "코드·파일 찾기",
     description: "어디에 있는지 찾기, 폴더·코드 구조 파악(고치지 않음)",
     aliases: ["탐색", "코드 탐색", "코드 검색", "파일 찾기", "구조 파악", "explore", "codebase"],
+    verify: "audit",
     candidates: [claude("claude-sonnet-5-6", "medium"), gemini("gemini-helium", "high"), sonnet55("medium")],
   }),
 
@@ -312,6 +321,7 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
     label: "코드 검수",
     description: "만든 코드를 다른 눈으로 검토, 보안 점검(고치지 않음)",
     aliases: ["검수", "리뷰", "코드 리뷰", "검토", "보안 점검", "review", "audit", "security"],
+    verify: "audit",
     crossVendor: true,
     candidates: [gemini("gemini-4-neon", "xhigh"), claude("claude-opus-5-6", "high"), sonnet55("high")],
   }),
@@ -442,6 +452,9 @@ export const orchestratorSettingsSchema = z.object({
   applyToAllWorkspaces: z.boolean().default(false),
   // 안전을 위해 기본값은 비워 두고, 채팅창 위 '오케스트라' 버튼으로 원하는 워크스페이스만 ON
   enabledWorkspaceIds: z.array(z.string()).default([]),
+  delegationMode: delegationModeSchema.default("active"),
+  // 연속으로 실패한 모델을 잠시 쉬게 하고 다음 순위를 쓰는 기능
+  autoCircuitBreaker: z.boolean().default(true),
   // 세션(5시간) / 주간 잔여 한도 임계치(%)
   minSessionRemainingPct: z.number().min(0).max(95).default(10),
   minWeeklyRemainingPct: z.number().min(0).max(95).default(10),
@@ -449,7 +462,7 @@ export const orchestratorSettingsSchema = z.object({
 });
 export type OrchestratorSettingsValues = z.infer<typeof orchestratorSettingsSchema>;
 
-/** v3 이하 문서에는 없던 도구·검증 설정을 같은 ID의 기본 카테고리 값으로 채웁니다. */
+/** v4 이하 문서에는 없던 도구·검증 설정을 같은 ID의 기본 카테고리 값으로 채웁니다. */
 function withHarnessDefaults(category: OrchestratorCategory): OrchestratorCategory {
   const preset = DEFAULT_CATEGORIES.find((c) => c.id === category.id);
   return preset
@@ -467,7 +480,7 @@ export function migrateOrchestratorSettings(
   fromVersion: number,
 ): OrchestratorSettingsValues {
   const migrated = migrateToV3(rawValues, fromVersion);
-  return fromVersion <= 3
+  return fromVersion <= 4
     ? { ...migrated, categories: migrated.categories.map(withHarnessDefaults) }
     : migrated;
 }
@@ -499,11 +512,7 @@ function migrateToV3(
       }));
 
     return {
-      enabled: base.enabled,
-      applyToAllWorkspaces: base.applyToAllWorkspaces,
-      enabledWorkspaceIds: base.enabledWorkspaceIds,
-      minSessionRemainingPct: base.minSessionRemainingPct,
-      minWeeklyRemainingPct: base.minWeeklyRemainingPct,
+      ...base,
       categories: [...DEFAULT_CATEGORIES, ...preservedCustomCategories],
     };
   }
@@ -550,11 +559,7 @@ function migrateToV3(
     const missingDefaults = DEFAULT_CATEGORIES.filter((c) => !existingIds.has(c.id));
 
     return {
-      enabled: base.enabled,
-      applyToAllWorkspaces: base.applyToAllWorkspaces,
-      enabledWorkspaceIds: base.enabledWorkspaceIds,
-      minSessionRemainingPct: base.minSessionRemainingPct,
-      minWeeklyRemainingPct: base.minWeeklyRemainingPct,
+      ...base,
       categories: [...upgradedCategories, ...missingDefaults],
     };
   }
@@ -565,7 +570,7 @@ function migrateToV3(
 export const orchestratorSettings = defineSettings({
   id: "orchestrator",
   scope: "host",
-  version: 4,
+  version: 5,
   schema: orchestratorSettingsSchema,
   migrate: migrateOrchestratorSettings,
 });
@@ -787,6 +792,24 @@ export const autoRankRpc = defineRpc({
   }),
 });
 
+export const workerModelHealthSchema = z.object({
+  providerModel: z.string(),
+  successCount: z.number().int().min(0),
+  failureCount: z.number().int().min(0),
+  consecutiveFailures: z.number().int().min(0),
+  avgDurationMs: z.number().nullable(),
+  lastError: z.string().nullable(),
+  lastStatusAt: z.string().nullable(),
+  cooldownUntil: z.string().nullable(),
+});
+export type WorkerModelHealth = z.infer<typeof workerModelHealthSchema>;
+
+export const resetHealthRpc = defineRpc({
+  name: "orchestrator.reset-health",
+  input: z.object({ providerModel: z.string().optional() }),
+  output: z.object({ remaining: z.array(workerModelHealthSchema) }),
+});
+
 /** 호스트에 등록된 도구 서버 이름과 이미 갖고 있는 프로바이더(실행 정보와 비밀 값은 내보내지 않음). */
 export const catalogToolServerSchema = z.object({
   name: z.string(),
@@ -801,6 +824,7 @@ export const catalogRpc = defineRpc({
     models: z.array(catalogModelOptionSchema),
     quotaPools: z.array(quotaPoolSummarySchema),
     toolServers: z.array(catalogToolServerSchema),
+    workerHealth: z.array(workerModelHealthSchema),
     fetchedAt: z.string(),
   }),
 });

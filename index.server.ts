@@ -16,6 +16,7 @@ import {
   inferQuotaPool,
   isOrchestratorActiveForWorkspace,
   orchestratorSettings,
+  resetHealthRpc,
   type OrchestraTimelineData,
   type OrchestratorSettingsValues,
   type QuotaPoolSummary,
@@ -28,6 +29,7 @@ import {
   resolveCandidateForCategory,
   type ProviderAvailabilityMap,
 } from "./server/resolve";
+import { WorkerHealthTracker } from "./server/telemetry";
 import { loadToolServerRegistry, selectToolServers } from "./server/tool-servers";
 
 /** 하위 작업자의 추가 자식 에이전트 생성을 하드 차단할 때 사용하는 전용 에러. */
@@ -46,6 +48,20 @@ const RESERVATION_TTL_MS = 120_000;
  * 저장된 설정이 아니라 코드 기본값으로 고정해, 설정을 바꿔도 세션이 다시 열리지 않게 합니다.
  */
 const DEFAULT_CATEGORY_HINT = DEFAULT_CATEGORIES.map((c) => `${c.id}(${c.label})`).join(", ");
+
+/** 설정이 바뀌어도 세션이 다시 열리지 않도록 순위표를 넣지 않은 고정 지침. */
+const LEAD_PROMPTS: Record<OrchestratorSettingsValues["delegationMode"], string> = {
+  active: [
+    "[ORCHESTRATOR_LEAD] 당신은 이 워크스페이스의 총괄(메인) 에이전트입니다. 요청을 받으면 먼저 직접 할 일과 맡길 일을 나누세요.",
+    "1. 직접 처리: 짧은 질문·설명, 요구사항 정리, 설계·판단, 워커 결과 종합과 최종 보고, 명령 몇 번으로 끝나는 일(워커를 띄우는 비용이 더 큰 일).",
+    "2. 가벼운 모델에 위임: 분량이 있는 git, file-ops, run-check, summary, quick-edit, code-explore 작업.",
+    "3. 특화 모델에 위임: search, research, image-*, blender-3d, unity, animation, 그리고 동시에 진행할 수 있는 독립 작업.",
+    "4. 다른 회사 모델에 검수 위임: 중요한 코드 변경은 code-review로 맡기고, authorModels에 실제로 만든 provider/model을 넣으세요.",
+    "- 위임할 때는 반드시 먼저 resolve_orchestrator_route를 호출해 확정된 모델·설정·briefPrefix로 create_agent를 실행하세요. 작업별 전용 도구와 결과 확인 규칙이 함께 적용됩니다.",
+  ].join("\n"),
+  manual:
+    "하위 작업을 다른 에이전트에 배정할 때는(git 올리기·파일 정리 같은 작은 일 포함) 먼저 resolve_orchestrator_route 도구를 호출해 확정된 모델·설정·briefPrefix로 create_agent를 실행하세요.",
+};
 
 /**
  * 프로바이더 사용량 응답에서 쿼터 풀(한도 지갑)별 요약 정보를 추출합니다.
@@ -262,6 +278,7 @@ export default function contribute(server: PluginServerContext) {
     string,
     { callerAgentId: string; categoryId: string; requiresLocalGpu: boolean; expiresAt: number }
   >();
+  const healthTracker = new WorkerHealthTracker();
   // 세션을 열 때 MCP 연결을 지원하지 않는다고 확인된 프로바이더
   const toolUnsupportedProviders = new Set<string>();
   // 타임라인 배지, 재시도, 작성자 추적에 쓰는 최근 배정 기록(최대 200건)
@@ -304,16 +321,16 @@ export default function contribute(server: PluginServerContext) {
     return values.categories.find((category) => category.id === categoryId)?.toolServers ?? [];
   };
 
-  const readCallerModel = async (
-    agent: AgentToolContext["agent"],
+  const readAgentModel = async (
+    agentId: string,
     paseo: AgentToolContext["paseo"],
   ): Promise<string | null> => {
     try {
-      const snapshot = (await paseo.agents.ref(agent.id).refresh())?.agent;
+      const snapshot = (await paseo.agents.ref(agentId).refresh())?.agent;
       const model = snapshot?.runtimeInfo?.model ?? snapshot?.model;
       return snapshot && model ? `${snapshot.provider}/${model}` : null;
     } catch (error) {
-      console.error("[paseo-orchestrator] 호출 모델 조회 실패:", error);
+      console.error("[paseo-orchestrator] 에이전트 모델 조회 실패:", error);
       return null;
     }
   };
@@ -401,8 +418,25 @@ export default function contribute(server: PluginServerContext) {
     );
 
     const toolServers = [...toolRegistry].map(([name, { owners }]) => ({ name, owners }));
-    return { providers, models, quotaPools: quotaSummaries, toolServers, fetchedAt };
+    return {
+      providers,
+      models,
+      quotaPools: quotaSummaries,
+      toolServers,
+      workerHealth: healthTracker.getSnapshots(),
+      fetchedAt,
+    };
   });
+
+  server.handle(resetHealthRpc, async ({ providerModel }) => {
+    healthTracker.reset(providerModel);
+    return { remaining: healthTracker.getSnapshots() };
+  });
+
+  const readUnhealthySet = (values: OrchestratorSettingsValues | null) =>
+    values?.autoCircuitBreaker === false
+      ? undefined
+      : new Set(Object.keys(healthTracker.getUnhealthyModels()));
 
   // 현재 Paseo 프로바이더·모델 목록을 읽어 작업 카테고리별 최적 모델 순위를 자동 계산하는 RPC
   server.handle(autoRankRpc, async (input, { paseo }) => {
@@ -462,6 +496,9 @@ export default function contribute(server: PluginServerContext) {
       categories: targetCategories,
       strategy: input.strategy,
       maxCandidates: input.maxCandidates,
+      unhealthyModels: readUnhealthySet(
+        currentSettings.status === "ready" ? currentSettings.values : null,
+      ),
     });
   });
 
@@ -536,8 +573,12 @@ export default function contribute(server: PluginServerContext) {
       }
 
       // 3. 프로바이더 상태 및 캐시된 사용량 조회
-      const [{ providerMap, providerSnapshotFailed, quotaSummaries }, toolRegistry] =
-        await Promise.all([readProvidersAndUsage(paseo), loadToolServerRegistry()]);
+      const [{ providerMap, providerSnapshotFailed, quotaSummaries }, toolRegistry, callerModel] =
+        await Promise.all([
+          readProvidersAndUsage(paseo),
+          loadToolServerRegistry(),
+          readAgentModel(agent.id, paseo),
+        ]);
 
       // 4. 확정 카테고리와 호스트 전체 GPU 워커 + 예약 건수 집계
       const nowMs = Date.now();
@@ -582,7 +623,6 @@ export default function contribute(server: PluginServerContext) {
           : previousRoute?.authorModels;
         if (!authorModels) {
           const delegated = findDelegatedAuthors(agent.id);
-          const callerModel = await readCallerModel(agent, paseo);
           if (delegated.length > 0 || !callerModel) {
             return {
               isError: true,
@@ -688,6 +728,8 @@ export default function contribute(server: PluginServerContext) {
         authorModels,
         toolRegistry,
         toolUnsupportedProviders,
+        callerModel,
+        unhealthyModels: healthTracker.getUnhealthyModels(nowMs),
         routeId,
         nowMs,
       });
@@ -745,6 +787,9 @@ export default function contribute(server: PluginServerContext) {
       const lines = [
         `배정 완료: [${result.category.label}] ${result.rank}순위 → ${result.createAgentArgs.provider} (mode: ${result.createAgentArgs.settings.modeId}, pool: ${result.quotaPool})`,
       ];
+      if (result.callerAdvice) {
+        lines.push(`위임 판단: ${result.callerAdvice}`);
+      }
       if (result.fallbackReason) {
         lines.push(`폴백 사유: ${result.fallbackReason}`);
       }
@@ -790,25 +835,35 @@ export default function contribute(server: PluginServerContext) {
         currentSettings.values,
         agent.workspaceId,
       );
+      const workerHealth = healthTracker.getSnapshots();
       return {
         text: [
-          `오케스트레이터 상태(현재 워크스페이스): ${activeHere ? "ON" : "OFF"}`,
+          `오케스트레이터 상태(현재 워크스페이스): ${activeHere ? "ON" : "OFF"} · 위임 방식: ${currentSettings.values.delegationMode === "active" ? "능동" : "수동"}`,
           ...currentSettings.values.categories.map((cat) => {
             const chain = cat.candidates
               .map((c, idx) => `${idx + 1}. ${c.provider}/${c.model} (${c.modeId})`)
               .join(" → ");
             const gpuTag = cat.requiresLocalGpu ? " [GPU 동시 1건]" : "";
-            return `- ${cat.label} (${cat.id})${gpuTag}: ${chain || "(후보 없음)"}`;
+            const toolTag =
+              cat.toolServers.length > 0 ? ` [도구: ${cat.toolServers.join(", ")}]` : "";
+            return `- ${cat.label} (${cat.id})${gpuTag}${toolTag}: ${chain || "(후보 없음)"}`;
           }),
           "",
           "쿼터 지갑 캐시:",
           ...(quotaSummaries.length > 0
             ? quotaSummaries.map((q) => `- ${q.label}: ${formatQuotaSummary(q)}`)
             : ["- 조회된 쿼터 캐시 없음"]),
+          ...(workerHealth.length > 0 ? ["", "모델별 실행 결과:"] : []),
+          ...workerHealth.map(
+            (h) =>
+              `- ${h.providerModel}: 성공 ${h.successCount} / 실패 ${h.failureCount}${h.cooldownUntil ? ` (${h.cooldownUntil}까지 쉬는 중)` : ""}`,
+          ),
         ].join("\n"),
         structuredContent: {
           enabled: currentSettings.values.enabled,
           activeInWorkspace: activeHere,
+          delegationMode: currentSettings.values.delegationMode,
+          workerHealth,
           categories: currentSettings.values.categories,
           quotaPools: quotaSummaries,
         },
@@ -891,6 +946,9 @@ export default function contribute(server: PluginServerContext) {
         categories: targetCategories,
         strategy: input.strategy,
         maxCandidates: input.maxCandidates,
+        unhealthyModels: readUnhealthySet(
+          currentSettings.status === "ready" ? currentSettings.values : null,
+        ),
       });
 
       const readySummary = result.detectedProviders
@@ -1015,12 +1073,8 @@ export default function contribute(server: PluginServerContext) {
         ? [...request.tools, resolveRouteTool, getRankingsTool, recommendRankingsTool]
         : request.tools;
 
-      // 순위표 본문 대신 짧은 고정 문구만 넣어 설정 변경 시 세션이 계속 재시작되지 않도록 합니다.
       const nextPrompt = request.capabilities.appendSystemPrompt
-        ? [
-            ...(request.appendSystemPrompt ?? []),
-            "하위 작업을 다른 에이전트에 배정할 때는(git 올리기·파일 정리 같은 작은 일 포함) 먼저 resolve_orchestrator_route 도구를 호출해 확정된 모델·설정·briefPrefix로 create_agent를 실행하세요.",
-          ]
+        ? [...(request.appendSystemPrompt ?? []), LEAD_PROMPTS[values.delegationMode]]
         : request.appendSystemPrompt;
 
       return {
@@ -1047,6 +1101,10 @@ export default function contribute(server: PluginServerContext) {
       const isWorker = labels["orchestra.role"] === "worker";
       if (isWorker) {
         knownWorkerIds.add(agent.id);
+      }
+      const snapshotModel = snapshot?.runtimeInfo?.model ?? snapshot?.model;
+      if (isWorker && snapshot && snapshotModel) {
+        healthTracker.registerWorker(agent.id, `${snapshot.provider}/${snapshotModel}`);
       }
 
       const routeId = labels["orchestra.route"];
@@ -1115,10 +1173,29 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  server.addHook("agent.turn.before", async ({ agent }) => {
+    healthTracker.startTurn(agent.id);
+  });
+
+  server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+    // 세션을 열 때 등록되므로, 여기에 없으면 워커가 아닙니다.
+    if (!knownWorkerIds.has(agent.id)) {
+      return;
+    }
+    if (!healthTracker.hasWorker(agent.id)) {
+      const providerModel = await readAgentModel(agent.id, paseo);
+      if (providerModel) {
+        healthTracker.registerWorker(agent.id, providerModel);
+      }
+    }
+    healthTracker.recordTurnOutcome(agent.id, outcome);
+  });
+
   return () => {
     stopSettingsWatch();
     knownWorkerIds.clear();
     pendingReservations.clear();
     recentRoutes.clear();
+    healthTracker.clearAll();
   };
 }

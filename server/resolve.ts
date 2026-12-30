@@ -10,7 +10,11 @@ import {
   type VerificationKind,
 } from "../shared/orchestrator";
 import { inferVendor } from "../shared/auto-rank";
+import type { UnhealthyModelEntry } from "./telemetry";
 import type { ToolServerRegistry } from "./tool-servers";
+
+/** 메인 모델과 배정된 워커의 관계. */
+export type DelegationKind = "downshift" | "cross-vendor" | "same-model" | "standard";
 
 /** 라우팅 판정에 필요한 프로바이더 가용성 정보(SDK 실제 타입 사용). */
 export interface ProviderAvailabilityMap {
@@ -50,6 +54,10 @@ export interface ResolveRouteInput {
   toolRegistry?: ToolServerRegistry;
   // 세션을 열 때 MCP 연결을 지원하지 않는다고 확인된 프로바이더
   toolUnsupportedProviders?: ReadonlySet<string>;
+  // 호출한 메인 에이전트의 현재 provider/model
+  callerModel?: string | null;
+  // 연속 실패로 쉬고 있는 모델(key: 소문자 provider/model)
+  unhealthyModels?: Readonly<Record<string, UnhealthyModelEntry>>;
   routeId: string;
   nowMs?: number;
 }
@@ -62,6 +70,8 @@ export interface ResolvedRouteSuccess {
   rank: number;
   selected: OrchestratorCandidate;
   quotaPool: ResolvedQuotaPool;
+  delegationKind: DelegationKind;
+  callerAdvice?: string;
   fallbackReason?: string;
   warnings: string[];
   skipped: Array<{
@@ -141,7 +151,7 @@ export function matchCategory(
   return { kind: "none" };
 }
 
-const VERIFICATION_STEPS: Record<Exclude<VerificationKind, "none">, string> = {
+const VERIFICATION_STEPS: Record<Exclude<VerificationKind, "none" | "audit">, string> = {
   code: "변경한 부분에 맞는 테스트·타입 검사·빌드를 실제로 실행하고, 실행한 명령과 결과를 근거로 적으세요.",
   visual:
     "결과물을 렌더링하거나 캡처한 뒤 이미지를 직접 열어 잘림·겹침·비율·누락을 확인하고, 확인한 이미지 경로를 근거로 적으세요. 3D는 서로 다른 각도에서 두 장 이상 확인하세요.",
@@ -153,6 +163,43 @@ const VERIFICATION_STEPS: Record<Exclude<VerificationKind, "none">, string> = {
 function vendorOf(providerModel: string): string {
   const [provider = "", ...model] = providerModel.trim().split("/");
   return inferVendor(provider, model.join("/") || provider);
+}
+
+/** 모델 이름으로 등급(3 최상위, 2 균형, 1 경량)을 추정합니다. "gemini" 속 "mini"는 제외합니다. */
+function estimateModelTier(providerModel: string): number {
+  const name = providerModel.toLowerCase();
+  if (/(haiku|luna|helium|hydrogen|(?<![a-z])mini(?![a-z])|flash|lite|nano)/.test(name)) {
+    return 1;
+  }
+  return /(opus|fable|astra|neon|carbon|(?<![a-z])pro(?![a-z])|ultra|max)/.test(name) ? 3 : 2;
+}
+
+function classifyDelegation(
+  callerModel: string | null | undefined,
+  selectedModel: string,
+  category: OrchestratorCategory,
+): { delegationKind: DelegationKind; callerAdvice?: string } {
+  if (!callerModel) {
+    return { delegationKind: "standard" };
+  }
+  if (callerModel.toLowerCase() === selectedModel.toLowerCase()) {
+    return {
+      delegationKind: "same-model",
+      // 검수는 새 눈으로 보는 것이 목적이므로 직접 처리하라고 권하지 않습니다.
+      callerAdvice: category.crossVendorReview
+        ? undefined
+        : `메인과 같은 모델(${selectedModel})입니다. 병렬 처리나 컨텍스트 분리가 목적이 아니면 직접 처리하는 편이 빠릅니다.`,
+    };
+  }
+  if (estimateModelTier(selectedModel) < estimateModelTier(callerModel)) {
+    return {
+      delegationKind: "downshift",
+      callerAdvice: `가벼운 모델(${selectedModel})에 맡겨 메인 모델의 한도와 컨텍스트를 아낍니다.`,
+    };
+  }
+  return {
+    delegationKind: vendorOf(selectedModel) === vendorOf(callerModel) ? "standard" : "cross-vendor",
+  };
 }
 
 /**
@@ -201,7 +248,11 @@ export function buildWorkerBriefPrefix(
       `- 전용 도구: ${category.toolServers.join(", ")} MCP 서버를 사용하는 작업입니다. 시작할 때 도구가 응답하는지 확인하고, 응답하지 않으면 다른 방법으로 대신하지 말고 원인을 보고하세요.`,
     );
   }
-  if (category.verification !== "none") {
+  if (category.verification === "audit") {
+    lines.push(
+      "- 읽기 전용: 파일을 고치거나 지우지 마세요. 발견한 항목마다 파일:줄, 심각도, 직접 확인했는지 추측인지를 적으세요.",
+    );
+  } else if (category.verification !== "none") {
     lines.push(
       `- 결과 확인: ${VERIFICATION_STEPS[category.verification]} 문제가 있으면 고친 뒤 다시 확인하되, 두 번 고쳐도 해결되지 않으면 실패로 보고하세요.`,
       "- 마지막 줄 형식: \"검증: 통과 | 실패 | 미실시 — 근거\" 중 하나로 끝내세요. 확인하지 않은 것을 통과로 적지 마세요.",
@@ -323,13 +374,14 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
   }
 
   const skipped: Array<{ rank: number; providerModel: string; reason: string }> = [];
-  let thresholdFallback: {
+  type Picked = {
     rank: number;
     candidate: OrchestratorCandidate;
     pool: ResolvedQuotaPool;
-    reason: string;
     sameVendor: boolean;
-  } | null = null;
+  };
+  let thresholdFallback: (Picked & { reason: string }) | null = null;
+  let cooldownFallback: (Picked & { reason: string }) | null = null;
 
   const authorVendors = new Set(
     category.crossVendorReview ? (input.authorModels ?? []).map(vendorOf) : [],
@@ -372,6 +424,33 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
   }
   const SAME_VENDOR_WARNING =
     "다른 회사 모델을 쓸 수 없어 작성자와 같은 회사 모델이 검수합니다. 독립된 검수로 보기 어렵습니다.";
+
+  const succeed = (picked: Picked, fallbackReason?: string, warnings: string[] = []) => {
+    const passedOver = [
+      ...sameVendorSkips(picked),
+      ...skipped.filter((entry) => entry.rank !== picked.rank),
+    ];
+    return buildSuccessResult({
+      routeId: input.routeId,
+      category,
+      rank: picked.rank,
+      candidate: picked.candidate,
+      pool: picked.pool,
+      workspaceId: input.workspaceId,
+      inputFiles: input.inputFiles,
+      callerModel: input.callerModel,
+      skipped: passedOver,
+      fallbackReason:
+        fallbackReason ??
+        (passedOver.map((s) => `${s.rank}순위(${s.providerModel}): ${s.reason}`).join(" / ") ||
+          undefined),
+      warnings: [
+        ...commonWarnings,
+        ...(picked.sameVendor ? [SAME_VENDOR_WARNING] : []),
+        ...warnings,
+      ],
+    });
+  };
 
   for (const item of orderedCandidates) {
     const { candidate, rank, providerModel, sameVendor } = item;
@@ -443,6 +522,7 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
 
     // 캐시된 쿼터 한도 검사(usage 리포트 상태값은 "available"이 맞습니다)
     const quota = quotaByPool.get(pool);
+    let lowQuotaReason: string | null = null;
     if (quota && quota.status === "available") {
       const active = getActiveQuota(quota, nowMs);
       const isClaudeFable =
@@ -474,71 +554,60 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
         active.fableWeekly < input.settings.minWeeklyRemainingPct;
 
       if (lowSession || lowWeekly || lowFableWeekly) {
-        const reasonText = lowSession
+        lowQuotaReason = lowSession
           ? `세션 잔여 ${active.session?.toFixed(1)}% < 임계치 ${input.settings.minSessionRemainingPct}%`
           : lowWeekly
             ? `주간 잔여 ${active.weekly?.toFixed(1)}% < 임계치 ${input.settings.minWeeklyRemainingPct}%`
             : `Fable 주간 잔여 ${active.fableWeekly?.toFixed(1)}% < 임계치 ${input.settings.minWeeklyRemainingPct}%`;
-        skipped.push({ rank, providerModel, reason: reasonText });
-        if (!thresholdFallback) {
-          thresholdFallback = { rank, candidate, pool, reason: reasonText, sameVendor };
-        }
-        continue;
       }
     }
 
-    const warnings = [...commonWarnings];
-    if (sameVendor) {
-      warnings.push(SAME_VENDOR_WARNING);
+    const picked = { rank, candidate, pool, sameVendor };
+    const unhealthy = input.settings.autoCircuitBreaker
+      ? input.unhealthyModels?.[providerModel.toLowerCase()]
+      : undefined;
+    if (unhealthy && unhealthy.cooldownUntilMs > nowMs) {
+      const minutes = Math.ceil((unhealthy.cooldownUntilMs - nowMs) / 60_000);
+      const reason = `최근 실패로 ${minutes}분간 쉬는 중${unhealthy.lastError ? `: ${unhealthy.lastError}` : ""}`;
+      skipped.push({ rank, providerModel, reason });
+      cooldownFallback ??= { ...picked, reason };
+      continue;
     }
-    if ((pool === "gemini" || pool === "antigravity-3p") && (!quota || quota.status !== "available")) {
-      warnings.push("Antigravity 쿼터 캐시 없음(수동 새로고침 정책상 자동 갱신하지 않음).");
+    if (lowQuotaReason) {
+      skipped.push({ rank, providerModel, reason: lowQuotaReason });
+      thresholdFallback ??= { ...picked, reason: lowQuotaReason };
+      continue;
     }
-    const passedOver = [...sameVendorSkips(item), ...skipped];
-    const fallbackReason =
-      passedOver.length > 0
-        ? passedOver.map((s) => `${s.rank}순위(${s.providerModel}): ${s.reason}`).join(" / ")
-        : undefined;
 
-    return buildSuccessResult({
-      routeId: input.routeId,
-      category,
-      rank,
-      candidate,
-      pool,
-      workspaceId: input.workspaceId,
-      inputFiles: input.inputFiles,
-      skipped: passedOver,
-      fallbackReason,
-      warnings,
-    });
+    const usesAntigravityQuota = pool === "gemini" || pool === "antigravity-3p";
+    return succeed(
+      picked,
+      undefined,
+      usesAntigravityQuota && quota?.status !== "available"
+        ? ["Antigravity 쿼터 캐시 없음(수동 새로고침 정책상 자동 갱신하지 않음)."]
+        : [],
+    );
   }
 
-  // 모든 후보가 임계치 미만이지만 > 0%인 백업 후보가 있으면 경고와 함께 선택
+  // 임계치 미만이지만 한도가 남은 후보
   if (thresholdFallback) {
-    const warnings = [
-      ...commonWarnings,
-      "설정된 최소 잔여 임계치 미만인 상태에서 실행합니다. 한도 초과 시 다음 후보로 재호출하세요.",
-    ];
-    if (thresholdFallback.sameVendor) {
-      warnings.push(SAME_VENDOR_WARNING);
-    }
-    const otherSkipped = [
-      ...sameVendorSkips(thresholdFallback),
-      ...skipped.filter((entry) => entry.rank !== thresholdFallback.rank),
-    ];
-    return buildSuccessResult({
-      routeId: input.routeId,
-      category,
-      rank: thresholdFallback.rank,
-      candidate: thresholdFallback.candidate,
-      pool: thresholdFallback.pool,
-      workspaceId: input.workspaceId,
-      inputFiles: input.inputFiles,
-      skipped: otherSkipped,
-      fallbackReason: `임계치를 넘는 ${thresholdFallback.sameVendor || authorVendors.size === 0 ? "" : "다른 회사 "}후보가 없어 잔여량이 남아 있는 ${thresholdFallback.rank}순위 백업 선택 (${thresholdFallback.reason})`,
-      warnings,
-    });
+    const scope = thresholdFallback.sameVendor || authorVendors.size === 0 ? "" : "다른 회사 ";
+    return succeed(
+      thresholdFallback,
+      `임계치를 넘는 ${scope}후보가 없어 잔여량이 남아 있는 ${thresholdFallback.rank}순위 백업 선택 (${thresholdFallback.reason})`,
+      [
+        "설정된 최소 잔여 임계치 미만인 상태에서 실행합니다. 한도 초과 시 다음 후보로 재호출하세요.",
+      ],
+    );
+  }
+
+  // 모두 쉬는 중이면 작업이 막히지 않도록 가장 높은 순위를 다시 시도합니다.
+  if (cooldownFallback) {
+    return succeed(
+      cooldownFallback,
+      `쓸 수 있는 후보가 모두 최근 실패로 쉬는 중이라 ${cooldownFallback.rank}순위 재시도 (${cooldownFallback.reason})`,
+      ["최근 실패한 모델을 다시 시도합니다. 또 실패하면 사용자에게 알리세요."],
+    );
   }
 
   return {
@@ -563,7 +632,7 @@ function buildNextSteps(
     "create_agent 호출 시 createAgentArgs의 필드를 그대로 전달하고, 필수 필드인 title(60자 이내)과 initialPrompt(맨 첫 줄에 briefPrefix를 그대로 붙인 뒤 작업 지시 작성)를 함께 넣으세요.",
     `워커 완료(finished) 알림이 오더라도 응답이 비어 있거나 'agent executor error' 같은 오류 문구뿐이면 실패입니다. 실패하면 retryOf에 "${routeId}"를 넣어 resolve_orchestrator_route를 다시 호출해 다음 순위로 재시도하세요. 'AI credits balance is too low'나 usage limit 같은 한도 소진이면 failedQuotaPools에 이 응답의 quotaPool 값도 함께 넣으세요.`,
   ];
-  if (category.verification !== "none") {
+  if (category.verification !== "none" && category.verification !== "audit") {
     steps.push(
       `워커 답변의 마지막 "검증:" 줄과 근거를 확인하세요. 실패·미실시이거나 근거가 없으면 완료로 처리하지 말고, 남은 문제와 이미 바뀐 파일을 지시문에 적어 retryOf "${routeId}"로 다음 순위에 넘기세요. 전용 도구나 프로그램이 꺼져 있는 문제라면 모델을 바꾸지 말고 사용자에게 알리세요.`,
     );
@@ -584,6 +653,7 @@ function buildSuccessResult(params: {
   pool: ResolvedQuotaPool;
   workspaceId: string | null;
   inputFiles?: readonly string[];
+  callerModel?: string | null;
   skipped: Array<{ rank: number; providerModel: string; reason: string }>;
   fallbackReason?: string;
   warnings: string[];
@@ -624,6 +694,7 @@ function buildSuccessResult(params: {
     rank: params.rank,
     selected: params.candidate,
     quotaPool: params.pool,
+    ...classifyDelegation(params.callerModel, createAgentArgs.provider, params.category),
     fallbackReason: params.fallbackReason,
     warnings: params.warnings,
     skipped: params.skipped,

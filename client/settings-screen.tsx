@@ -24,15 +24,18 @@ import {
   groupCategories,
   inferQuotaPool,
   orchestratorSettings,
+  resetHealthRpc,
   resolveUnattendedModeId,
   type AutoRankCategoryResult,
   type AutoRankProviderSummary,
   type AutoRankStrategy,
+  type DelegationMode,
   type OrchestratorCandidate,
   type OrchestratorCategory,
   type OrchestratorSettingsValues,
   type VerificationKind,
 } from "../shared/orchestrator";
+import { inferVerification } from "../shared/auto-rank";
 
 const THRESHOLD_OPTIONS = [
   { label: "제한 없음 (0%)", value: "0" },
@@ -54,6 +57,12 @@ const VERIFICATION_OPTIONS: Array<{ label: string; value: VerificationKind }> = 
   { label: "테스트·타입 검사·빌드 실행", value: "code" },
   { label: "렌더링·캡처 후 이미지 확인", value: "visual" },
   { label: "출처 URL 교차 확인", value: "sources" },
+  { label: "읽기 전용 (고치지 않고 근거만 보고)", value: "audit" },
+];
+
+const DELEGATION_MODE_OPTIONS: Array<{ label: string; value: DelegationMode }> = [
+  { label: "능동 (메인 모델이 스스로 판단해 위임)", value: "active" },
+  { label: "수동 (위임하기로 했을 때만 배정)", value: "manual" },
 ];
 
 const MAX_CANDIDATES_OPTIONS = [
@@ -79,6 +88,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
   const settings = useSettings(orchestratorSettings);
   const fetchCatalog = useRpc(catalogRpc);
   const fetchAutoRank = useRpc(autoRankRpc);
+  const resetHealth = useRpc(resetHealthRpc);
   const toast = useToast();
 
   const newCatLabelRef = useRef<SettingsInputHandle>(null);
@@ -549,6 +559,16 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
     }));
   };
 
+  const handleResetHealth = async (providerModel?: string) => {
+    try {
+      await resetHealth({ providerModel });
+      await catalogQuery.refetch();
+      toast.show("실행 기록을 초기화했습니다.", { variant: "success" });
+    } catch (error) {
+      toast.error(`초기화 실패: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
   const addNewCategory = async () => {
     const trimmedLabel = (newCatLabelRef.current?.getText() ?? newCategoryLabel).trim();
     const trimmedDesc = (newCatDescRef.current?.getText() ?? newCategoryDesc).trim();
@@ -614,7 +634,12 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
       requiresLocalGpu: newCategoryGpu,
       maxConcurrent: newCategoryGpu ? 1 : null,
       toolServers: [],
-      verification: "none",
+      verification: inferVerification({
+        id: slug,
+        label: trimmedLabel,
+        description: trimmedDesc,
+        requiresLocalGpu: newCategoryGpu,
+      }),
       crossVendorReview: false,
       candidates: initialCandidates,
     };
@@ -929,6 +954,21 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
             }
           />
           <SettingsSelect
+            label="메인 모델 위임 방식"
+            hint="새 대화를 시작하거나 대화를 다시 열 때 적용됩니다."
+            value={values.delegationMode}
+            options={DELEGATION_MODE_OPTIONS}
+            disabled={settings.saving}
+            onValueChange={(next) => void saveNext({ ...values, delegationMode: next })}
+          />
+          <SettingsSwitch
+            label="연속 실패 모델 자동 우회"
+            hint="3번 연속 실패하거나 한도 오류가 난 모델을 잠시 쉬게 하고 다음 순위를 씁니다."
+            value={values.autoCircuitBreaker}
+            disabled={settings.saving}
+            onValueChange={(next) => void saveNext({ ...values, autoCircuitBreaker: next })}
+          />
+          <SettingsSelect
             label="세션(5시간) 최소 잔여 한도"
             hint="이 비율 미만이면 다음 순위 모델로 자동 넘어갑니다."
             value={String(values.minSessionRemainingPct)}
@@ -1096,6 +1136,52 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
           ) : null}
         </SettingsCard>
       </SettingsSection>
+
+      {catalog?.workerHealth.length ? (
+        <SettingsSection
+          title="모델별 실행 결과"
+          trailing={
+            <Pressable
+              accessibilityRole="button"
+              style={styles.chipButton}
+              onPress={() => void handleResetHealth()}
+            >
+              <Text style={styles.chipText}>전체 초기화</Text>
+            </Pressable>
+          }
+        >
+          <SettingsCard>
+            <View style={styles.quotaGrid}>
+              {catalog.workerHealth.map((health) => (
+                <View key={health.providerModel} style={styles.quotaRow}>
+                  <View style={{ flexShrink: 1 }}>
+                    <Text style={styles.quotaTitle}>{health.providerModel}</Text>
+                    <Text style={styles.poolCaption}>
+                      성공 {health.successCount} · 실패 {health.failureCount}
+                      {health.avgDurationMs !== null
+                        ? ` · 평균 ${(health.avgDurationMs / 1000).toFixed(1)}초`
+                        : ""}
+                      {health.cooldownUntil ? " · 쉬는 중" : ""}
+                    </Text>
+                    {health.lastError ? (
+                      <Text style={styles.errorText}>최근 오류: {health.lastError}</Text>
+                    ) : null}
+                  </View>
+                  {health.cooldownUntil ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      style={styles.chipButton}
+                      onPress={() => void handleResetHealth(health.providerModel)}
+                    >
+                      <Text style={styles.chipText}>다시 사용</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ))}
+            </View>
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
 
       {groupCategories(values.categories).map((group) => (
         <SettingsSection key={group.name} title={`${group.name} (${group.categories.length})`}>
