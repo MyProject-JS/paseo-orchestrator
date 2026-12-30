@@ -37,8 +37,10 @@ execFileSync(process.execPath, [path.join(rootDir, "node_modules/typescript/bin/
 const load = createRequire(import.meta.url);
 const { StudioEngine } = load(path.join(outDir, "server/engine.js"));
 const { checkNodes, normalizeRelativePath, pathsOverlap } = load(path.join(outDir, "server/plan.js"));
-const { chooseModel, CategoryCatalog } = load(path.join(outDir, "server/models.js"));
+const { chooseModel, preferOtherVendor, CategoryCatalog } = load(path.join(outDir, "server/models.js"));
 const { ProjectStore } = load(path.join(outDir, "server/store.js"));
+const { WorkspaceGuard } = load(path.join(outDir, "server/workspace.js"));
+const { createTools } = load(path.join(outDir, "server/tools.js"));
 const contribute = load(path.join(outDir, "index.server.js")).default;
 
 const DIRECTOR = { id: "director", cwd: "/work", model: { provider: "p", model: "base" } };
@@ -53,6 +55,7 @@ const department = (id, extra = {}) => ({
   ownedPaths: [`game/${id}`],
   deliverables: ["결과"],
   dependsOn: [],
+  tasks: [],
   ...extra,
 });
 const taskInput = (id, extra = {}) => ({
@@ -73,7 +76,7 @@ function setup({ settings = {}, models = ["p/a", "p/b", "p/c"], failLaunch = () 
   const sent = [];
   const stopped = [];
   const engine = new StudioEngine({
-    settings: () => ({ enabledWorkspaceIds: [], maxConcurrent: 4, maxAttempts: 2, maxRounds: 2, leadCategory: "", ...settings }),
+    settings: () => ({ enabledWorkspaceIds: [], maxConcurrent: 4, maxAttempts: 2, maxRounds: 2, maxReviews: 0, leadCategory: "", reviewCategory: "", ...settings }),
     describeCategories: () => "",
     onChange: () => {},
     gateway: {
@@ -89,13 +92,14 @@ function setup({ settings = {}, models = ["p/a", "p/b", "p/c"], failLaunch = () 
       async send(agentId, text) {
         sent.push({ agentId, text });
       },
+      forget: () => {},
       async stop(agentId) {
         stopped.push(agentId);
       },
     },
   });
   const start = async (departments) => {
-    const project = engine.propose({ title: "게임", goal: "게임", contracts: "규약", departments }, DIRECTOR);
+    const project = engine.propose({ title: "게임", goal: "게임", contracts: "규약", acceptance: ["켜진다", "점수가 오른다"], departments }, DIRECTOR);
     engine.approve(project.id);
     await tick();
     return project;
@@ -135,7 +139,7 @@ test("중복 ID, 없는 의존, 순환, 담당 범위 이탈을 거부한다", (
 test("승인하기 전에는 아무 에이전트도 실행하지 않는다", async () => {
   const { engine, launched } = setup();
   const project = engine.propose(
-    { title: "게임", goal: "g", contracts: "c", departments: [department("code")] },
+    { title: "게임", goal: "g", contracts: "c", acceptance: ["a"], departments: [department("code")] },
     DIRECTOR,
   );
   engine.pump();
@@ -250,15 +254,16 @@ test("보고 없이 끝나면 한 번만 재촉하고, 배경 작업이 남아 �
   assert.equal(s.launched.length, 2);
 });
 
-test("도구를 쓸 수 없는 작업자의 마지막 답변은 확인이 필요한 결과로 받는다", async () => {
+test("보고 도구를 쓸 수 없는 모델의 결과는 완료로 보지 않고 다른 모델로 다시 시도한다", async () => {
   const s = setup();
   const project = await s.start([department("code")]);
   await s.submit(s.launched[0].agentId, [taskInput("t1")]);
   s.engine.markToolless(s.launched[1].agentId);
   s.engine.turnEnded(s.launched[1].agentId, completed);
-  const [task] = project.departments[0].tasks;
-  assert.equal(task.status, "done");
-  assert.equal(task.report.issues.length, 1);
+  await tick();
+  assert.equal(s.launched[2].title, "t1");
+  assert.equal(s.launched[2].choice.model, "b");
+  assert.equal(project.departments[0].tasks[0].status, "running");
 });
 
 test("작업 제출 횟수를 제한하고 끝나지 않은 작업이 있으면 보고를 거부한다", async () => {
@@ -330,6 +335,307 @@ test("준비된 모델 중 제외되지 않은 첫 순위를 고르고, 순위�
   assert.equal(catalog.isEmpty, true);
 });
 
+test("작업을 직접 적은 분야는 팀장 없이 실행하고, 보완할 때는 팀장을 둔다", async () => {
+  const s = setup();
+  const project = await s.start([
+    department("code", { tasks: [taskInput("t1"), taskInput("t2")] }),
+    department("scene", { dependsOn: ["code"], tasks: [taskInput("t3", { ownedPaths: ["game/scene"] })] }),
+  ]);
+  assert.deepEqual(s.titles(), ["t1", "t2"]);
+  assert.equal(s.launched[0].parentAgentId, DIRECTOR.id);
+  await s.finish(s.launched[0].agentId);
+  await s.finish(s.launched[1].agentId);
+  assert.equal(s.titles().at(-1), "t3");
+  assert.equal(project.departments[0].status, "done");
+  await s.finish(s.launched[2].agentId, "failed");
+  assert.equal(project.departments[1].status, "failed");
+  assert.equal(project.status, "integrating");
+  s.engine.requestFix(DIRECTOR.id, "code", "고치기");
+  await tick();
+  assert.equal(s.titles().at(-1), "code 팀장");
+  assert.match(s.launched.at(-1).prompt, /고치기/);
+
+  assert.throws(
+    () => s.engine.propose({ title: "x", goal: "x", contracts: "x", acceptance: ["x"], departments: [department("code", { tasks: [taskInput("t", { ownedPaths: ["other"] })] })] }, { ...DIRECTOR, id: "d2" }),
+    /밖의 경로/,
+  );
+});
+
+const verdict = (...passed) => ({
+  notes: "",
+  results: passed.map((ok, index) => ({ criterion: index + 1, passed: ok, evidence: "눌러 봄" })),
+});
+
+test("마무리하기 전에 독립 검수하고, 불합격이면 돌려보내고, 합격이면 끝낸다", async () => {
+  const s = setup({ settings: { maxReviews: 2 } });
+  const project = await s.start([department("a")]);
+  await s.finish(s.launched[0].agentId);
+  s.engine.closeFor(DIRECTOR.id, "done", "다 됨");
+  await tick();
+  assert.equal(project.status, "verifying");
+  const first = s.launched.at(-1);
+  assert.equal(first.role, "reviewer");
+  assert.equal(s.engine.roleOf(first.agentId), "reviewer");
+  assert.throws(() => s.engine.judge(first.agentId, verdict(true)), /빠짐없이/);
+  assert.throws(() => s.engine.report(first.agentId, report()), /보고를 받을 수 없/);
+  s.engine.judge(first.agentId, verdict(true, false));
+  s.engine.turnEnded(first.agentId, completed);
+  assert.equal(project.status, "integrating");
+  assert.match(s.sent.at(-1).text, /불합격/);
+
+  s.engine.closeFor(DIRECTOR.id, "done", "고침");
+  await tick();
+  const second = s.launched.at(-1);
+  assert.notEqual(second.agentId, first.agentId);
+  s.engine.judge(second.agentId, verdict(true, true));
+  s.engine.turnEnded(second.agentId, completed);
+  assert.equal(project.status, "done");
+  assert.match(s.sent.at(-1).text, /통과/);
+  assert.deepEqual(s.engine.view(project).acceptance.map((item) => item.passed), [true, true]);
+});
+
+test("검수 횟수를 다 쓰거나 검수자를 실행하지 못하면 그 사실을 남기고 끝낸다", async () => {
+  const s = setup({ settings: { maxReviews: 1 } });
+  const project = await s.start([department("a")]);
+  await s.finish(s.launched[0].agentId);
+  s.engine.closeFor(DIRECTOR.id, "done", "다 됨");
+  await tick();
+  s.engine.judge(s.launched.at(-1).agentId, verdict(false, true));
+  s.engine.turnEnded(s.launched.at(-1).agentId, completed);
+  s.engine.closeFor(DIRECTOR.id, "done", "고침");
+  assert.equal(project.status, "done");
+  assert.match(project.review.note, /다시 검수하지 않았/);
+
+  const broken = setup({ settings: { maxReviews: 1 }, failLaunch: ({ role }) => (role === "reviewer" ? "실패" : null) });
+  const other = await broken.start([department("a")]);
+  await broken.finish(broken.launched[0].agentId);
+  broken.engine.closeFor(DIRECTOR.id, "done", "다 됨");
+  await tick();
+  await tick();
+  assert.equal(other.status, "done");
+  assert.match(other.review.note, /검수를 하지 못했습니다/);
+  assert.match(broken.sent.at(-1).text, /하지 못했습니다/);
+});
+
+test("검수 중에 중지하면 검수자를 멈춘다", async () => {
+  const s = setup({ settings: { maxReviews: 1 } });
+  const project = await s.start([department("a")]);
+  await s.finish(s.launched[0].agentId);
+  s.engine.closeFor(DIRECTOR.id, "done", "다 됨");
+  await tick();
+  s.engine.cancel(project.id);
+  assert.deepEqual(s.stopped, [s.launched.at(-1).agentId]);
+});
+
+test("검수자는 다른 회사의 모델을 먼저 고른다", () => {
+  const ranked = [
+    { provider: "claude", model: "claude-a" },
+    { provider: "antigravity", model: "claude-b" },
+    { provider: "antigravity", model: "gemini-c" },
+  ];
+  assert.deepEqual(
+    preferOtherVendor(ranked, { provider: "claude", model: "claude-z" }).map((choice) => choice.model),
+    ["gemini-c", "claude-a", "claude-b"],
+  );
+});
+
+function workspace() {
+  const root = fs.mkdtempSync(path.join(buildDir, "work-"));
+  const write = (file, body) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), body);
+  };
+  const read = (file) => (fs.existsSync(path.join(root, file)) ? fs.readFileSync(path.join(root, file), "utf8") : null);
+  return { root, write, read, guard: new WorkspaceGuard(fs.mkdtempSync(path.join(buildDir, "data-"))) };
+}
+
+test("복구 지점은 사용자의 저장소와 줄바꿈을 건드리지 않고, 되돌린 것도 다시 되돌릴 수 있다", async () => {
+  const { root, write, read, guard } = workspace();
+  execFileSync("git", ["init", "-q"], { cwd: root });
+  write(".gitattributes", "* text=auto eol=lf\n");
+  write("game/a b.txt", "하나\r\n");
+  write("other.txt", "밖");
+  const status = () => execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" });
+  const before = status();
+  await guard.checkpoint("p", root, "시작 전", ["game"]);
+  assert.equal(status(), before);
+
+  write("game/a b.txt", "둘");
+  write("game/new.txt", "새 파일");
+  await guard.checkpoint("p", root, "작업 완료", ["game"]);
+  const [latest, first] = await guard.list("p", root);
+  assert.deepEqual([latest.label, first.label], ["작업 완료", "시작 전"]);
+
+  write("other.txt", "밖에서 바뀜");
+  await guard.restore("p", root, first.id, ["game"]);
+  assert.equal(read("game/a b.txt"), "하나\r\n");
+  assert.equal(read("game/new.txt"), null);
+  assert.equal(read("other.txt"), "밖에서 바뀜");
+  await assert.rejects(guard.restore("p", root, latest.id, ["."]), /한 번도 저장하지 않은/);
+  assert.equal(read("other.txt"), "밖에서 바뀜");
+  await guard.restore("p", root, latest.id, ["game"]);
+  assert.equal(read("game/a b.txt"), "둘");
+  assert.equal(read("game/new.txt"), "새 파일");
+  await assert.rejects(guard.restore("p", root, latest.id, ["none"]), /한 번도 저장하지 않은/);
+});
+
+test("워크트리의 .git 파일, 하위 저장소, 파일과 폴더의 뒤바뀜, 대소문자만 바꾼 이름도 저장하고 되돌린다", async () => {
+  const { root, write, read, guard } = workspace();
+  const names = () => fs.readdirSync(root).sort();
+  write(".git", "gitdir: C:/elsewhere\n");
+  write("sub/.git", "gitdir: C:/elsewhere\n");
+  write("sub/a.txt", "하위");
+  write("swap", "파일");
+  write("Name.txt", "처음");
+  await guard.checkpoint("p", root, "시작 전", ["."]);
+  const [first] = await guard.list("p", root);
+
+  fs.rmSync(path.join(root, "swap"));
+  write("swap/inner.txt", "폴더");
+  fs.renameSync(path.join(root, "Name.txt"), path.join(root, "name.txt"));
+  write("name.txt", "바뀜");
+  await guard.restore("p", root, first.id, ["."]);
+  assert.deepEqual(names(), [".git", "Name.txt", "sub", "swap"]);
+  assert.equal(read("swap"), "파일");
+  assert.equal(read("Name.txt"), "처음");
+  assert.equal(read("sub/a.txt"), "하위");
+  assert.match(read(".git"), /elsewhere/);
+
+  const [, changed] = await guard.list("p", root);
+  assert.match(changed.label, /되돌리기 직전/);
+  await guard.restore("p", root, changed.id, ["."]);
+  assert.deepEqual(names(), [".git", "name.txt", "sub", "swap"]);
+  assert.equal(read("swap/inner.txt"), "폴더");
+  assert.equal(read("name.txt"), "바뀜");
+});
+
+test("되돌리기는 대소문자가 다른 경로를 처리하고, 저장하지 않은 큰 파일과 경로는 건드리지 않는다", async () => {
+  const { root, write, read, guard } = workspace();
+  write("Game/Code/A.txt", "처음");
+  write("game/b/user.txt", "사용자");
+  await guard.checkpoint("p", root, "작업 완료: A\n둘째 줄", ["game/code"]);
+  await guard.checkpoint("p", root, "작업 완료: B", ["game/b"]);
+  const [, onlyA] = await guard.list("p", root);
+  assert.equal(onlyA.label, "작업 완료: A 둘째 줄");
+  await assert.rejects(guard.restore("p", root, onlyA.id, ["game/b"]), /한 번도 저장하지 않은/);
+  assert.equal(read("game/b/user.txt"), "사용자");
+
+  if (process.platform === "win32") {
+    write("Game/Code/A.txt", "바뀜");
+    await guard.restore("p", root, onlyA.id, ["game/code"]);
+    assert.equal(read("Game/Code/A.txt"), "처음");
+  }
+
+  const large = path.join(root, "Game/Code/A.txt/big.bin");
+  fs.rmSync(path.join(root, "Game/Code/A.txt"));
+  write("Game/Code/A.txt/big.bin", "");
+  fs.truncateSync(large, 51 * 1024 * 1024);
+  await assert.rejects(guard.restore("p", root, onlyA.id, ["Game/Code"]), /덮어쓰지 않았/);
+  assert.equal(fs.statSync(large).size, 51 * 1024 * 1024);
+
+  if (process.platform === "win32") {
+    fs.rmSync(path.join(root, "Game/Code/A.txt"), { recursive: true });
+    write("Game/Code/a.txt", "");
+    fs.truncateSync(path.join(root, "Game/Code/a.txt"), 51 * 1024 * 1024);
+    await assert.rejects(guard.restore("p", root, onlyA.id, ["game/code"]), /덮어쓰지 않았/);
+    assert.equal(fs.statSync(path.join(root, "Game/Code/a.txt")).size, 51 * 1024 * 1024);
+  }
+});
+
+test("되돌리는 동안에는 마무리와 보완 요청을 받지 않는다", async () => {
+  const { root, write, read, guard } = workspace();
+  write("game/code/t1", "처음");
+  const s = setup();
+  const project = s.engine.propose(
+    { title: "게임", goal: "g", contracts: "c", acceptance: ["a"], departments: [department("code", { tasks: [taskInput("t1")] })] },
+    { ...DIRECTOR, cwd: root },
+  );
+  await guard.checkpoint(project.id, root, "시작 전", ["game/code"]);
+  s.engine.approve(project.id);
+  await tick();
+  await s.finish(s.launched[0].agentId);
+  write("game/code/t1", "바뀜");
+  const { director } = createTools(s.engine, new CategoryCatalog(root), guard, () => true);
+  const call = (name, input) => director.find((tool) => tool.name === name).execute(input, { agent: { id: DIRECTOR.id } });
+  const [first] = await guard.list(project.id, root);
+  const finish = { outcome: "done", summary: "끝" };
+  const restoring = call("studio_restore", { checkpoint: first.id, paths: ["game/code"] });
+  while (!(await guard.list(project.id, root)).some(({ label }) => label.startsWith("되돌리기 직전"))) {}
+  const [closed, fixed] = await Promise.all([
+    call("studio_close", finish),
+    call("studio_request_fix", { departmentId: "code", instructions: "x" }),
+  ]);
+  assert.match(closed.text, /처리하고 있습니다/);
+  assert.match(fixed.text, /처리하고 있습니다/);
+  assert.equal((await restoring).isError, undefined);
+  assert.equal(read("game/code/t1"), "처음");
+  assert.equal((await call("studio_close", finish)).isError, undefined);
+  assert.equal(project.status, "done");
+});
+
+test("선행 분야가 실패하면 미리 적어 둔 작업도 시작하지 않는다", async () => {
+  const s = setup();
+  const project = await s.start([
+    department("a", { tasks: [taskInput("t1", { ownedPaths: ["game/a"] })] }),
+    department("b", { dependsOn: ["a"], tasks: [taskInput("t2", { ownedPaths: ["game/b"] })] }),
+    department("c", { tasks: [taskInput("t3", { ownedPaths: ["game/c"] })] }),
+  ]);
+  const byTitle = (title) => s.launched.find((launched) => launched.title === title);
+  await s.finish(byTitle("t1").agentId, "failed");
+  await tick();
+  assert.equal(project.departments[1].status, "blocked");
+  assert.equal(byTitle("t2"), undefined);
+  await s.finish(byTitle("t3").agentId);
+  assert.equal(project.status, "integrating");
+});
+
+test("새 항목이 없는 이전 프로젝트 파일도 읽고, 합격 기준이 없으면 검수하지 않는다", async () => {
+  const s = setup({ settings: { maxReviews: 2 } });
+  const project = await s.start([department("a")]);
+  await s.finish(s.launched[0].agentId);
+  const { acceptance: _acceptance, review: _review, ...old } = JSON.parse(JSON.stringify(project));
+  const next = setup({ settings: { maxReviews: 2 } });
+  next.engine.restore([old]);
+  assert.equal(next.engine.roleOf("none"), null);
+  assert.deepEqual(next.engine.view(next.engine.get(project.id)).acceptance, []);
+  assert.equal(next.engine.closeFor(DIRECTOR.id, "done", "끝").status, "done");
+});
+
+test("중지한 뒤에 온 보고는 확인하지 않고 거절한다", async () => {
+  const s = setup();
+  const project = await s.start([department("code", { tasks: [taskInput("t1")] })]);
+  s.engine.cancel(project.id);
+  assert.throws(() => s.engine.reportScope(s.launched[0].agentId), /보고를 받을 수 없/);
+});
+
+test("담당 경로 밖을 바꾼 작업자에게 한 번 돌려놓을 기회를 주고, 남으면 기록한다", async () => {
+  const { root, write, guard } = workspace();
+  write("game/code/t1", "");
+  write("shared.txt", "원본");
+  const s = setup();
+  const project = s.engine.propose(
+    { title: "게임", goal: "g", contracts: "c", acceptance: ["a"], departments: [department("code", { tasks: [taskInput("t1"), taskInput("t2")] })] },
+    { ...DIRECTOR, cwd: root },
+  );
+  s.engine.approve(project.id);
+  await tick();
+  const [first] = s.launched;
+  await guard.begin(first.agentId, root);
+  const catalog = new CategoryCatalog(root);
+  const { worker } = createTools(s.engine, catalog, guard, () => true);
+  const send = () => worker[0].execute({ status: "done", summary: "s", files: ["game/code/t1"], verification: "v" }, { agent: { id: first.agentId } });
+
+  write("game/code/t2/x", "동시에 실행된 다른 작업");
+  write("shared.txt", "바뀜!");
+  const warning = await send();
+  assert.equal(warning.isError, true);
+  assert.match(warning.text, /shared\.txt/);
+  assert.doesNotMatch(warning.text, /t2/);
+  assert.equal((await send()).isError, undefined);
+  assert.match(project.departments[0].tasks[0].report.issues.join(), /shared\.txt/);
+  assert.match((await guard.list(project.id, root))[0].label, /t1/);
+});
+
 test("플러그인은 총괄에게만 계획 도구를 붙이고 팀장의 직접 생성을 막는다", async (t) => {
   const home = fs.mkdtempSync(path.join(buildDir, "home-"));
   const lead = { ...department("a"), status: "planning", tasks: [], rounds: 0, fixes: 0, fixRequest: null, needsWake: false, report: null };
@@ -338,7 +644,7 @@ test("플러그인은 총괄에게만 계획 도구를 붙이고 팀장의 직�
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(
     path.join(dir, "st-1.json"),
-    JSON.stringify({ id: "st-1", title: "t", goal: "g", contracts: "c", cwd: home, directorId: "director", directorModel: DIRECTOR.model, status: "running", createdAt: 1, closingSummary: null, departments: [lead] }),
+    JSON.stringify({ id: "st-1", title: "t", goal: "g", contracts: "c", cwd: home, directorId: "director", directorModel: DIRECTOR.model, acceptance: ["a"], review: { rounds: 0, verdict: null, note: null, run: { agentId: null, active: false } }, status: "running", createdAt: 1, closingSummary: null, departments: [lead] }),
   );
 
   const previous = process.env.PASEO_HOME;
@@ -405,7 +711,7 @@ test("플러그인은 총괄에게만 계획 도구를 붙이고 팀장의 직�
   const [propose] = (await open({})).tools;
   const refused = await propose.execute({}, { agent: { id: "new", workspaceId: "ws-2" }, paseo });
   assert.match(refused.text, /꺼져 있습니다/);
-  assert.deepEqual(names(await open({})), ["studio_propose_plan", "studio_status", "studio_request_fix", "studio_close"]);
+  assert.deepEqual(names(await open({})), ["studio_propose_plan", "studio_status", "studio_request_fix", "studio_restore", "studio_close"]);
   assert.deepEqual(names(await open({ agentId: "lead-1", reason: "resume" })), ["studio_submit_tasks", "studio_report"]);
   assert.equal(await open({ background: true }), undefined);
   assert.equal(await open({ labels: { "paseo.parent-agent-id": "someone" } }), undefined);

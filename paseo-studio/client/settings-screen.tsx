@@ -10,7 +10,7 @@ import {
 import { Text } from "react-native";
 import { studioSettings, type StudioSettings } from "../shared/studio";
 
-type NumericSetting = "maxConcurrent" | "maxAttempts" | "maxRounds";
+type NumericSetting = "maxConcurrent" | "maxAttempts" | "maxRounds" | "maxReviews";
 
 const NUMERIC_SETTINGS: { key: NumericSetting; label: string; hint: string; options: number[] }[] = [
   {
@@ -30,6 +30,12 @@ const NUMERIC_SETTINGS: { key: NumericSetting; label: string; hint: string; opti
     label: "분야당 작업 제출 횟수",
     hint: "팀장이 결과를 검토한 뒤 작업을 추가할 수 있는 횟수입니다.",
     options: [1, 2, 3, 4, 5, 6],
+  },
+  {
+    key: "maxReviews",
+    label: "독립 검수 횟수",
+    hint: "완성품을 다른 회사의 모델이 실행해 보고 합격 기준별로 판정합니다. 0이면 검수하지 않습니다.",
+    options: [0, 1, 2, 3, 4],
   },
 ];
 

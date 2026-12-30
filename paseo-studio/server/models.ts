@@ -54,6 +54,14 @@ export function chooseModel(
   );
 }
 
+/** 같은 회사의 모델인지 비교하는 이름. 한 프로바이더가 여러 회사의 모델을 제공하므로 모델 이름으로 판단합니다. */
+const vendorOf = (choice: ModelChoice) => choice.model.split("-")[0];
+
+export function preferOtherVendor(candidates: readonly ModelChoice[], author: ModelChoice): ModelChoice[] {
+  const sameVendor = (candidate: ModelChoice) => Number(vendorOf(candidate) === vendorOf(author));
+  return [...candidates].sort((a, b) => sameVendor(a) - sameVendor(b));
+}
+
 /** 기존 순위표를 작업 유형 목록으로 제공합니다. 파일이 없으면 빈 목록으로 동작합니다. */
 export class CategoryCatalog {
   private categories: Category[] = [];

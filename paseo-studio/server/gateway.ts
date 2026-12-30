@@ -1,7 +1,8 @@
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { PROJECT_CARD_KIND, PROJECT_CARD_VERSION, type ModelChoice, type Project } from "../shared/studio";
 import type { AgentGateway, LaunchRequest } from "./engine";
-import { chooseModel, type CategoryCatalog, type ProviderState } from "./models";
+import { chooseModel, preferOtherVendor, type CategoryCatalog, type ProviderState } from "./models";
+import type { WorkspaceGuard } from "./workspace";
 
 export type Paseo = AgentToolContext["paseo"];
 
@@ -17,7 +18,10 @@ const PROVIDER_WAIT_MS = 3000;
 export class PaseoGateway implements AgentGateway {
   private paseo: Paseo | null = null;
 
-  constructor(private readonly catalog: CategoryCatalog) {}
+  constructor(
+    private readonly catalog: CategoryCatalog,
+    private readonly guard: WorkspaceGuard,
+  ) {}
 
   /** Paseo 연결은 훅과 도구에서만 받을 수 있어, 처음 받은 것을 계속 씁니다. */
   connect(paseo: Paseo): boolean {
@@ -30,14 +34,27 @@ export class PaseoGateway implements AgentGateway {
     return this.paseo !== null;
   }
 
-  async pickModel(category: string, excluded: readonly string[], fallback: ModelChoice) {
+  async pickModel(
+    category: string,
+    excluded: readonly string[],
+    fallback: ModelChoice,
+    independentOf?: ModelChoice,
+  ) {
     await this.catalog.refresh();
     const ranked = this.catalog.find(category)?.candidates ?? [];
-    return chooseModel([...ranked, fallback], excluded, await this.providers());
+    const candidates = [...ranked, fallback];
+    return chooseModel(
+      independentOf ? preferOtherVendor(candidates, independentOf) : candidates,
+      excluded,
+      await this.providers(),
+    );
   }
 
   async launch(request: LaunchRequest) {
     const { choice } = request;
+    if (request.role === "worker") {
+      await this.guard.begin(request.agentId, request.cwd);
+    }
     const create = () =>
       this.api().agents.create({
         agentId: request.agentId,
@@ -53,7 +70,7 @@ export class PaseoGateway implements AgentGateway {
         labels: {
           "studio.role": request.role,
           // paseo-orchestrator가 재위임을 막고 GPU 작업 수를 함께 셀 수 있게 합니다.
-          ...(request.role === "worker"
+          ...(request.role !== "lead"
             ? {
                 "orchestra.role": "worker",
                 "orchestra.category": request.category,
@@ -78,7 +95,12 @@ export class PaseoGateway implements AgentGateway {
     await this.api().agents.ref(agentId).send(text, { activeTurnBehavior: "queue" });
   }
 
+  forget(agentId: string) {
+    this.guard.forget(agentId);
+  }
+
   async stop(agentId: string) {
+    this.forget(agentId);
     await this.api().agents.ref(agentId).archive();
   }
 

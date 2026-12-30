@@ -114,6 +114,43 @@ function DepartmentRow({
   );
 }
 
+/** 완성품의 합격 기준과 독립 검수 결과 */
+function Criteria({ theme, styles, project }: { theme: Theme; styles: Styles; project: ProjectView }) {
+  const { acceptance, review } = project;
+  return (
+    <View style={styles.department}>
+      <Text style={styles.department_title}>
+        합격 기준{review.model ? <Text style={styles.muted}> · 검수: {review.model}</Text> : null}
+      </Text>
+      {acceptance.map(({ text, passed, evidence }, index) => (
+        <View key={text} style={styles.task}>
+          <View style={styles.row}>
+            <Text style={styles.task_title}>
+              {index + 1}. {text}
+            </Text>
+            {passed === null ? null : (
+              <Text
+                style={[
+                  styles.status,
+                  { color: passed ? theme.colors.statusSuccess : theme.colors.statusDanger },
+                ]}
+              >
+                {passed ? "합격" : "불합격"}
+              </Text>
+            )}
+          </View>
+          {passed === false ? (
+            <Text style={styles.muted} numberOfLines={3}>
+              {evidence}
+            </Text>
+          ) : null}
+        </View>
+      ))}
+      {review.note ? <Text style={styles.muted}>{review.note}</Text> : null}
+    </View>
+  );
+}
+
 /** 계획 승인과 진행 상황을 한곳에서 보여 주는 카드입니다. */
 export function ProjectCard({ item, theme }: PluginTimelineItemProps<ProjectCardData>) {
   const { projectId, title } = item.data;
@@ -168,7 +205,7 @@ export function ProjectCard({ item, theme }: PluginTimelineItemProps<ProjectCard
 
   const names = new Map(project.departments.map((department) => [department.id, department.role]));
   const awaiting = project.status === "awaiting_approval";
-  const live = project.status === "running" || project.status === "integrating";
+  const live = ["running", "integrating", "verifying"].includes(project.status);
 
   return (
     <View style={styles.card}>
@@ -178,6 +215,7 @@ export function ProjectCard({ item, theme }: PluginTimelineItemProps<ProjectCard
       </View>
       <Text style={styles.text}>{project.closingSummary ?? project.goal}</Text>
       {awaiting ? <Text style={styles.muted}>공통 규약: {project.contracts}</Text> : null}
+      <Criteria theme={theme} styles={styles} project={project} />
       {project.departments.map((department) => (
         <DepartmentRow key={department.id} theme={theme} styles={styles} department={department} names={names} />
       ))}

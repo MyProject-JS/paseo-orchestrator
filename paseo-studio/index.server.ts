@@ -15,7 +15,8 @@ import { PaseoGateway, type Paseo } from "./server/gateway";
 import { CategoryCatalog } from "./server/models";
 import { DIRECTOR_GUIDE } from "./server/prompts";
 import { ProjectStore } from "./server/store";
-import { createTools } from "./server/tools";
+import { createTools, ownedPathsOf } from "./server/tools";
+import { WorkspaceGuard } from "./server/workspace";
 
 const PLUGIN_ID = "paseo-studio";
 const PARENT_LABEL = "paseo.parent-agent-id";
@@ -28,9 +29,11 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(studioSettings);
   let currentSettings: StudioSettings = studioSettings.schema.parse({});
 
-  const store = new ProjectStore(join(paseoHome, "plugin-data", PLUGIN_ID, "projects"));
+  const dataDirectory = join(paseoHome, "plugin-data", PLUGIN_ID);
+  const store = new ProjectStore(join(dataDirectory, "projects"));
+  const guard = new WorkspaceGuard(join(dataDirectory, "checkpoints"));
   const catalog = new CategoryCatalog(paseoHome);
-  const gateway = new PaseoGateway(catalog);
+  const gateway = new PaseoGateway(catalog, guard);
   const listeners = new Map<string, Set<(project: Project) => void>>();
 
   const engine = new StudioEngine({
@@ -44,7 +47,7 @@ export default function contribute(server: PluginServerContext) {
       }
     },
   });
-  const tools = createTools(engine, catalog, (workspaceId) => isActiveIn(currentSettings, workspaceId));
+  const tools = createTools(engine, catalog, guard, (workspaceId) => isActiveIn(currentSettings, workspaceId));
   /** 응답이 끝나면 다시 열어야 하는 대화 */
   const pendingRefresh = new Set<string>();
 
@@ -172,12 +175,24 @@ export default function contribute(server: PluginServerContext) {
     engine.turnEnded(agent.id, ended);
   });
 
+  const approving = new Set<string>();
   server.handle(projectActionRpc, async ({ projectId, action }, { paseo }) => {
     await connect(paseo);
     try {
       if (action === "approve") {
+        const project = engine.get(projectId);
+        if (approving.has(projectId)) {
+          return { ok: false, message: "이미 승인을 처리하고 있습니다." };
+        }
+        if (project?.status === "awaiting_approval") {
+          approving.add(projectId);
+          await guard.checkpoint(project.id, project.cwd, "시작 전", ownedPathsOf(project)).catch((error) => {
+            console.error("[paseo-studio] 시작 전 복구 지점을 남기지 못했습니다:", error);
+          });
+          approving.delete(projectId);
+        }
         engine.approve(projectId);
-        return { ok: true, message: "승인했습니다. 팀장을 시작합니다." };
+        return { ok: true, message: "승인했습니다. 작업을 시작합니다." };
       }
       if (action === "discard") {
         engine.discard(projectId);
