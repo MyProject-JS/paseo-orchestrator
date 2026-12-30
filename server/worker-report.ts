@@ -25,15 +25,23 @@ export interface WorkerReport {
 
 const MAX_REPORT_CHARS = 8_000;
 
-// 프로바이더가 오류를 답변으로 내보내고 턴을 정상 종료하는 경우가 있습니다.
 const ERROR_ANSWER_PATTERNS = [
-  /^[⚠\uFE0F\s]*[A-Z][A-Z_]{3,} \(code \d{3}\)/,
-  /^[⚠\uFE0F\s]*(?:agent executor error|(?:your )?ai credits balance is too low)/i,
+  /^[A-Z][A-Z_]{3,} \(code \d{3}\)/,
+  /^(?:\[system error\]|agent executor error|unknown model id|(?:your )?ai credits balance is too low|you[’']ve (?:hit|reached) your )/i,
 ];
 
-// 형식 안내문("통과 | 실패 | 미실시")을 그대로 옮긴 줄은 판정으로 보지 않습니다.
-const VERIFICATION_LINE_PATTERN =
-  /^[\s>*#\-`]*검증[\s*]*[:：][\s*]*(통과|실패|미실시)(?!\s*\|)(.*)$/m;
+/**
+ * 프로바이더가 오류를 답변으로 내보내고 턴을 정상 종료하는 경우를 찾습니다.
+ * 작업자는 한국어로 보고하므로, 오류를 고쳤다는 보고와는 첫 줄의 한글 유무로 구분합니다.
+ */
+function isErrorAnswer(answer: string): boolean {
+  const firstLine = answer.split("\n", 1)[0]!.replace(/^[⚠\uFE0F\s]+/, "");
+  return !/[가-힣]/.test(firstLine) && ERROR_ANSWER_PATTERNS.some((pattern) => pattern.test(firstLine));
+}
+
+const VERIFICATION_LINE_PATTERN = /^[\s>*#\-`]*검증[\s*]*[:：][\s*]*(\S.*)$/m;
+// "통과하지 못함"이나 "실패 없음"을 거꾸로 읽지 않도록, 판정 뒤에는 구분 기호만 허용합니다.
+const VERIFICATION_STATUS_PATTERN = /^(통과|실패|미실시)[\s*`]*(?:$|[.,:：(\-–—].*$)/;
 
 /**
  * 워커가 마친 턴을 판정합니다.
@@ -43,6 +51,7 @@ export function judgeWorkerTurn(
   outcome: TurnOutcome,
   items: readonly TurnItem[],
   verification: VerificationKind = "none",
+  backgroundWorkCount = 0,
 ): WorkerReport {
   const answers = items.flatMap((item) =>
     item.type === "assistant_message" && item.text?.trim() ? [item.text.trim()] : [],
@@ -58,11 +67,17 @@ export function judgeWorkerTurn(
   if (items.length === 0) {
     return { verdict: { kind: "completed", note: "답변을 읽지 못했습니다. 작업자의 기록을 직접 확인하세요." }, text: "" };
   }
-  if (!last) {
-    const error = items.filter((item) => item.type === "error").at(-1)?.message;
-    return { verdict: { kind: "failed", error: { message: error ?? "답변 없이 끝났습니다." } }, text: "" };
+  // 오류 뒤에 답변이 이어졌으면 스스로 회복한 것입니다.
+  const ending = items.filter((item) => item.type === "error" || (item.type === "assistant_message" && item.text?.trim())).at(-1);
+  if (ending?.type === "error") {
+    return { verdict: { kind: "failed", error: { message: ending.message ?? "실행 실패" } }, text: last };
   }
-  if (ERROR_ANSWER_PATTERNS.some((pattern) => pattern.test(last))) {
+  if (!last) {
+    return backgroundWorkCount > 0
+      ? { verdict: { kind: "completed", note: "아직 답변이 없습니다." }, text: "" }
+      : { verdict: { kind: "failed", error: { message: "답변 없이 끝났습니다." } }, text: "" };
+  }
+  if (isErrorAnswer(last)) {
     return { verdict: { kind: "failed", error: { message: last.slice(0, 300) } }, text: answers.slice(-2).join("\n\n") };
   }
 
@@ -78,9 +93,15 @@ export function judgeWorkerTurn(
     };
   }
   const text = answers.slice(reportStart).join("\n\n");
-  const [, status, detail = ""] = VERIFICATION_LINE_PATTERN.exec(text) ?? [];
-  const note = `검증 ${status}${detail.replace(/\*/g, "").trimEnd()}`.slice(0, 300);
-  return { verdict: { kind: status === "통과" ? "completed" : "unverified", note }, text };
+  const line = (VERIFICATION_LINE_PATTERN.exec(text)?.[1] ?? "").replace(/[*`]/g, "").trim().slice(0, 300);
+  const status = VERIFICATION_STATUS_PATTERN.exec(line)?.[1];
+  if (!status) {
+    return {
+      verdict: { kind: "completed", note: `검증 결과가 정해진 형식이 아니어서 판정하지 못했습니다. 직접 판단하세요: "${line}"` },
+      text,
+    };
+  }
+  return { verdict: { kind: status === "통과" ? "completed" : "unverified", note: `검증 ${line}` }, text };
 }
 
 function describeVerdict(verdict: WorkerVerdict): string {
@@ -109,9 +130,9 @@ export function formatWorkerResult(params: {
     `- 작업: ${params.title} (${params.providerModel}, agentId: ${agentId})`,
     `- 판정: ${describeVerdict(report.verdict)}`,
   ];
-  if (params.backgroundWorkCount > 0 && report.verdict.kind !== "failed") {
+  if (params.backgroundWorkCount > 0) {
     lines.push(
-      `- 다음: 작업자가 띄운 백그라운드 작업 ${params.backgroundWorkCount}개가 아직 실행 중입니다. 작업자가 이어서 답하면 다시 알립니다.`,
+      `- 다음: 작업자가 띄운 백그라운드 작업 ${params.backgroundWorkCount}개가 아직 실행 중입니다. 작업자가 이어서 답하면 다시 알립니다. 그 전에 같은 작업을 다시 맡기지 마세요. 멈춰야 하면 cancel_agent를 먼저 쓰세요.`,
     );
   } else if (report.verdict.kind === "failed") {
     lines.push(

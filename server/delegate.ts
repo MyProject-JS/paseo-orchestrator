@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { AgentToolContext, AgentToolResult } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { DEFAULT_CATEGORIES, inferQuotaPool } from "../shared/orchestrator";
+import { DEFAULT_CATEGORIES } from "../shared/orchestrator";
 import { describeRouteFailure, type ResolvedRouteSuccess, type ResolveRouteResult } from "./resolve";
-import { isQuotaError } from "./telemetry";
+import { exhaustedPoolOf } from "./telemetry";
 
 /** 이 라벨이 있는 작업자는 턴이 끝날 때 플러그인이 부모에게 결과를 직접 알립니다. */
 export const REPORT_LABEL = "orchestra.report";
@@ -69,6 +69,43 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const LANDING_CHECKS = 3;
+const LANDING_CHECK_INTERVAL_MS = 500;
+const UNCERTAIN_ERROR_PATTERN = /time[d ]*\s?out|disconnect|connection|closed|abort|ECONN|EPIPE/i;
+
+/** 작업자가 만들어졌는지 확인할 수 없는 오류. 다른 모델로 넘어가면 같은 작업이 두 번 실행될 수 있습니다. */
+class UncertainCreationError extends Error {
+  constructor(
+    readonly agentId: string,
+    cause: string,
+  ) {
+    super(cause);
+  }
+}
+
+/** 생성 요청이 실패한 뒤 작업자가 실제로 생겼는지 확인합니다. */
+async function findLanded(paseo: AgentToolContext["paseo"], agentId: string, message: string) {
+  const uncertain = UNCERTAIN_ERROR_PATTERN.test(message);
+  for (let attempt = 1; ; attempt += 1) {
+    let lookupFailed = false;
+    try {
+      const found = (await paseo.agents.ref(agentId).refresh())?.agent;
+      if (found) {
+        return found;
+      }
+    } catch (error) {
+      lookupFailed = !/not found/i.test(messageOf(error));
+    }
+    if (!uncertain && !lookupFailed) {
+      return null;
+    }
+    if (attempt === LANDING_CHECKS) {
+      throw new UncertainCreationError(agentId, message);
+    }
+    await new Promise((resolve) => setTimeout(resolve, LANDING_CHECK_INTERVAL_MS));
+  }
+}
+
 async function createWorker(
   { agent, paseo }: Pick<AgentToolContext, "agent" | "paseo">,
   input: DelegateInput,
@@ -87,17 +124,15 @@ async function createWorker(
     });
   } catch (error) {
     // 응답만 늦었을 뿐 이미 만들어졌다면, 같은 작업을 두 번 맡기지 않도록 그대로 씁니다.
-    const existing = await paseo.agents
-      .ref(agentId)
-      .refresh()
-      .catch(() => null);
-    if (!existing || existing.agent.archivedAt || existing.agent.status === "error") {
-      if (existing && !existing.agent.archivedAt) {
-        await paseo.agents
-          .ref(agentId)
-          .archive()
-          .catch(() => {});
-      }
+    const landed = await findLanded(paseo, agentId, messageOf(error));
+    if (!landed) {
+      throw error;
+    }
+    if (landed.status === "error" || landed.archivedAt) {
+      await paseo.agents
+        .ref(agentId)
+        .archive()
+        .catch(() => {});
       throw error;
     }
   }
@@ -114,10 +149,10 @@ export async function delegateTask(
   const excludeCandidates = [...(input.excludeCandidates ?? [])];
   const failedQuotaPools = [...(input.failedQuotaPools ?? [])];
   const refusals: string[] = [];
+  const tried = new Set<string>();
   const withRefusals = (text: string) =>
     refusals.length > 0 ? [text, "작업자를 만들지 못한 모델:", ...refusals].join("\n") : text;
 
-  // 실패한 모델은 다음 배정에서 빠지므로 후보 수만큼만 반복합니다.
   for (;;) {
     const assigned = await assign({ ...routeInput, taskSummary: title, excludeCandidates, failedQuotaPools });
     if ("error" in assigned) {
@@ -128,6 +163,11 @@ export async function delegateTask(
       return { isError: true, text: withRefusals(describeRouteFailure(result)) };
     }
     const providerModel = result.createAgentArgs.provider;
+    if (tried.has(providerModel)) {
+      release(result.routeId);
+      return { isError: true, text: withRefusals(`이미 거부된 ${providerModel}이 다시 배정되어 멈췄습니다.`) };
+    }
+    tried.add(providerModel);
     if (context.signal?.aborted) {
       release(result.routeId);
       return { isError: true, text: withRefusals("요청이 취소되어 작업자를 만들지 않았습니다.") };
@@ -163,11 +203,20 @@ export async function delegateTask(
       };
     } catch (error) {
       const message = messageOf(error);
+      if (error instanceof UncertainCreationError) {
+        return {
+          isError: true,
+          text: withRefusals(
+            `${providerModel} 작업자가 만들어졌는지 확인하지 못했습니다(${message.slice(0, 200)}). 같은 작업이 두 번 실행되지 않도록 다음 순위로 넘어가지 않았습니다. get_agent_status로 agentId ${error.agentId}를 확인하고, 없을 때만 다시 맡기세요.`,
+          ),
+        };
+      }
       release(result.routeId, message);
       refusals.push(`- ${providerModel}: ${message.slice(0, 200)}`);
       excludeCandidates.push(providerModel);
-      if (isQuotaError(message)) {
-        failedQuotaPools.push(inferQuotaPool(result.selected.provider, result.selected.model, result.selected.quotaPool));
+      const exhausted = exhaustedPoolOf(providerModel, message);
+      if (exhausted) {
+        failedQuotaPools.push(exhausted);
       }
     }
   }

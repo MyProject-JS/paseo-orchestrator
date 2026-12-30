@@ -39,7 +39,7 @@ import {
   type RouteInput,
 } from "./server/delegate";
 import { serveRouteLink } from "./server/route-link";
-import { isQuotaError, WorkerHealthTracker } from "./server/telemetry";
+import { exhaustedPoolOf, WorkerHealthTracker } from "./server/telemetry";
 import { formatWorkerResult, judgeWorkerTurn, type TurnItem } from "./server/worker-report";
 import { loadToolServerRegistry, selectToolServers } from "./server/tool-servers";
 
@@ -291,11 +291,15 @@ export default function contribute(server: PluginServerContext) {
       categoryId: string;
       requiresLocalGpu: boolean;
       expiresAt: number;
+      /** 생성까지 맡은 쪽이 직접 푸는 예약. 같은 호출자의 재시도로 풀지 않습니다. */
+      managed: boolean;
       /** 예약으로 만든 에이전트. 그 전에 읽기 시작한 목록에는 아직 없을 수 있습니다. */
       created?: { agentId: string; at: number };
     }
   >();
   const healthTracker = new WorkerHealthTracker();
+  // 작업자를 조회하지 못해도 결과를 알릴 곳과 관리 주체를 알 수 있도록 세션을 열 때 보관합니다(최대 300건).
+  const workerLabels = new Map<string, Readonly<Record<string, string>>>();
   // 세션을 열 때 MCP 연결을 지원하지 않는다고 확인된 프로바이더
   const toolUnsupportedProviders = new Set<string>();
   // 타임라인 배지, 재시도, 작성자 추적에 쓰는 최근 배정 기록(최대 200건)
@@ -642,6 +646,7 @@ export default function contribute(server: PluginServerContext) {
     if (isRetryCall) {
       for (const [existingRouteId, resv] of pendingReservations.entries()) {
         if (
+          !resv.managed &&
           resv.callerAgentId === agent.id &&
           resv.categoryId === resolvedCategoryId
         ) {
@@ -744,6 +749,7 @@ export default function contribute(server: PluginServerContext) {
       categoryId: result.category.id,
       requiresLocalGpu: result.category.requiresLocalGpu,
       expiresAt: nowMs + RESERVATION_TTL_MS,
+      managed: !releaseOwn,
     });
 
     // 부모 타임라인 배지 보강용 최근 배정 기록(최대 200건 유지)
@@ -911,12 +917,9 @@ export default function contribute(server: PluginServerContext) {
       return { status: "unready", message: "오케스트라가 아직 준비되지 않았습니다." };
     }
     const caller = (await hostPaseo.agents.ref(request.callerAgentId).refresh())?.agent;
-    const failedQuotaPools = request.failures
-      .filter(({ error }) => isQuotaError(error))
-      .map(({ model }) => {
-        const [provider = "", id = ""] = model.split(/\/(.*)/);
-        return inferQuotaPool(provider, id);
-      });
+    const failedQuotaPools = request.failures.flatMap(
+      ({ model, error }) => exhaustedPoolOf(model, error) ?? [],
+    );
     const assigned = await assignRoute(
       {
         category: request.category,
@@ -967,6 +970,11 @@ export default function contribute(server: PluginServerContext) {
       const isWorkerLabel = request.labels["orchestra.role"] === "worker";
       if (isWorkerLabel) {
         knownWorkerIds.add(request.agentId);
+        const oldest = workerLabels.keys().next().value;
+        if (workerLabels.size >= 300 && oldest) {
+          workerLabels.delete(oldest);
+        }
+        workerLabels.set(request.agentId, request.labels);
       }
 
       const parentId = request.labels["paseo.parent-agent-id"];
@@ -1183,7 +1191,7 @@ export default function contribute(server: PluginServerContext) {
         console.error("[paseo-orchestrator] 작업자 조회 실패:", error);
         return undefined;
       });
-    const labels = snapshot?.labels ?? {};
+    const labels = snapshot?.labels ?? workerLabels.get(agent.id) ?? {};
     if (!known && !["worker", "lead"].includes(labels["orchestra.role"] ?? "")) {
       return null;
     }
@@ -1193,7 +1201,11 @@ export default function contribute(server: PluginServerContext) {
     }
     return {
       labels,
-      providerModel: snapshot && model ? `${snapshot.provider}/${model}` : "모델 확인 실패",
+      providerModel:
+        snapshot && model
+          ? `${snapshot.provider}/${model}`
+          : (healthTracker.modelOf(agent.id) ?? "모델 확인 실패"),
+      labelsKnown: Boolean(snapshot) || workerLabels.has(agent.id),
       backgroundWorkCount: snapshot?.backgroundWork?.count ?? 0,
       archived: Boolean(snapshot?.archivedAt),
     };
@@ -1232,6 +1244,7 @@ export default function contribute(server: PluginServerContext) {
       outcome,
       await readTurnItems(agent.id, turnId, paseo),
       category?.verification,
+      backgroundWorkCount,
     );
     const { verdict } = report;
     if (backgroundWorkCount === 0 || verdict.kind === "failed") {
@@ -1242,7 +1255,10 @@ export default function contribute(server: PluginServerContext) {
     // create_agent로 만든 작업자는 Paseo가 완료를 알리므로, 오류가 완료로 알려졌을 때만 바로잡습니다.
     // Studio의 작업자는 Studio가 직접 관리합니다.
     const correctsPaseo =
-      verdict.kind === "failed" && outcome.kind === "completed" && !labels["studio.role"];
+      worker.labelsKnown &&
+      verdict.kind === "failed" &&
+      outcome.kind === "completed" &&
+      !labels["studio.role"];
     if (parentId && !worker.archived && (labels[REPORT_LABEL] === "parent" || correctsPaseo)) {
       await notifyParent(
         paseo,
@@ -1275,6 +1291,7 @@ export default function contribute(server: PluginServerContext) {
     closeRouteLink();
     stopSettingsWatch();
     knownWorkerIds.clear();
+    workerLabels.clear();
     pendingReservations.clear();
     recentRoutes.clear();
     healthTracker.clearAll();

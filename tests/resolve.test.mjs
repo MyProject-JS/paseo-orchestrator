@@ -1577,8 +1577,12 @@ test("31. 연속 실패한 모델은 쉬게 하되, 한도가 없는 모델로 �
   assert.equal(review.createAgentArgs.provider, "claude/claude-opus-5-6");
   assert.deepEqual(review.skipped.map((entry) => entry.rank).sort(), [1, 3, 4]);
 
-  tracker.recordTurnOutcome("w1", { kind: "completed" }, nowMs);
-  assert.deepEqual(tracker.getUnhealthyModels(nowMs), {});
+  // 쉬기 전에 시작한 턴의 성공으로는 휴식을 풀지 않습니다.
+  for (const [startedAt, resting] of [[t0, 1], [nowMs, 0]]) {
+    tracker.startTurn("w1", startedAt);
+    tracker.recordTurnOutcome("w1", { kind: "completed" }, nowMs + 1000);
+    assert.equal(Object.keys(tracker.getUnhealthyModels(nowMs)).length, resting);
+  }
 });
 
 test("32. 검수·탐색 작업에는 읽기 전용 지시만 붙고, 새 카테고리는 확인 방식을 추정한다", () => {
@@ -1744,7 +1748,27 @@ test("34. 답변 내용까지 읽어 오류·빈 응답·검증 실패를 완료
     assert.equal(judge(say(`${line}\n\n상세`)).verdict.kind, "unverified", line);
   }
   assert.match(judge(say("끝났습니다.")).verdict.note, /검증 결과를 적지 않았습니다/);
-  assert.match(judge(say("검증: 통과 | 실패 | 미실시")).verdict.note, /적지 않았습니다/);
+  for (const line of ["통과 | 실패 | 미실시", "통과하지 못했습니다. 두 테스트 실패", "실패한 테스트 없음. 40개 통과", "통과 못함"]) {
+    const { verdict } = judge(say(`검증: ${line}`));
+    assert.equal(verdict.kind, "completed", line);
+    assert.match(verdict.note, /정해진 형식이 아니어서/);
+  }
+  for (const line of ["통과", "통과 (npm test)", "통과. 40개", "`통과` - 확인"]) {
+    assert.match(judge(say(`검증: ${line}`)).verdict.note, /^검증 통과/, line);
+  }
+
+  for (const text of [
+    "⚠ Unknown model ID: gemini-4-neon",
+    "You’ve hit your usage limit. Upgrade to Pro or try again at 4:44 PM.",
+    "[System Error] You’ve hit your usage limit.\n\ncode: usageLimitExceeded",
+  ]) {
+    assert.equal(judge(say(text)).verdict.kind, "failed", text);
+  }
+  assert.equal(judge(say("NOT_FOUND (code 404) 오류를 수정했고 회귀 테스트를 통과했습니다.")).verdict.kind, "completed");
+  const brokenOff = [...say("확인하는 중입니다."), { type: "error", message: "stream closed" }];
+  assert.equal(judge(brokenOff).verdict.kind, "failed");
+  assert.equal(judge([...brokenOff, ...say("다시 연결해 마쳤습니다.")]).verdict.kind, "completed");
+  assert.equal(judgeWorkerTurn(done, [{ type: "tool_call" }], "code", 1).verdict.kind, "completed");
   assert.equal(judge(say("지적 사항 없음"), "audit").verdict.note, "완료");
   const trailing = judge(say("준비", "검증: 실패 — 원인", "정리도 마쳤습니다."));
   assert.equal(trailing.verdict.kind, "unverified");
@@ -1781,11 +1805,26 @@ test("35. 거부된 모델은 바로 쉬고, 한도 소진은 같은 지갑 전�
   tracker.recordTurnOutcome("new", { kind: "completed" }, t0 + 3000);
   assert.deepEqual(pools(tracker), []);
 
-  for (const [model, error] of [["claude/claude-fable-5-2", "usage limit reached"], [opus, "429 too many requests"]]) {
+  for (const [model, error] of [["claude/claude-fable-5-2", "usage limit reached"], [opus, "429 too many requests"], [opus, "RESOURCE_EXHAUSTED (code 429): Too many requests."]]) {
     const single = new WorkerHealthTracker();
     single.recordFailure(model, error, t0);
     assert.deepEqual([Object.keys(single.getUnhealthyModels(t0)), pools(single)], [[model], []]);
   }
+
+  // 2026-12-30 Codex가 실제로 돌려준 문구
+  const codexLimit = new WorkerHealthTracker();
+  codexLimit.registerWorker("review", "codex/gpt-6.3-astra");
+  const message = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at 4:44 PM.";
+  codexLimit.recordTurnOutcome("review", { kind: "failed", error: { code: "usageLimitExceeded", message } }, t0);
+  assert.deepEqual(pools(codexLimit), ["codex"]);
+  const planB = route("code-review", {
+    authorModels: [opus],
+    providerMap: { ...readyProviders(), codex: { status: "ready", enabled: true } },
+    excludeCandidates: ["antigravity/gemini-4-neon"],
+    restingPools: codexLimit.getRestingPools(t0),
+    nowMs: t0,
+  });
+  assert.match(planB.skipped.find((entry) => entry.rank === 3).reason, /쉬는 중.*usage limit/);
 
   // 검증 미통과는 모델 장애로 보지 않습니다.
   tracker.registerWorker("w", "codex/gpt-6.3-astra");
@@ -1814,6 +1853,7 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
   let createError = (options) =>
     options.config.provider === "claude/claude-opus-5-6" ? new Error("Unknown model ID") : null;
   let landsAnyway = false;
+  let lookupFails = false;
   const paseo = {
     providers: {
       snapshot: async () => ({ entries: FULL_HOST_PROVIDERS }),
@@ -1831,7 +1871,10 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
         if (error) throw error;
       },
       ref: (id) => ({
-        refresh: async () => (agents.has(id) ? { agent: agents.get(id) } : null),
+        refresh: async () => {
+          if (lookupFails && id !== "main") throw new Error("connection lost");
+          return agents.has(id) ? { agent: agents.get(id) } : null;
+        },
         send: async (text, options) => sent.push({ id, text, options }),
         timeline: { refetch: async () => ({ entries }), append: async () => {} },
       }),
@@ -1897,11 +1940,21 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
     assert.equal((await delegate()).isError, undefined);
     assert.equal(created.length, before + 1);
 
-    // 모두 거부되면 이유를 모아 알립니다.
+    // 만들어졌는지 확인할 수 없으면 다음 순위로 넘어가지 않습니다.
+    lookupFails = true;
+    const unsure = await delegate();
+    assert.equal(unsure.isError, true);
+    assert.match(unsure.text, /만들어졌는지 확인하지 못했습니다/);
+    assert.equal(created.length, before + 2);
+    lookupFails = false;
+
+    // 모두 거부되면 이유를 모아 알립니다. 한 모델의 호출 제한은 같은 지갑의 다른 모델을 막지 않습니다.
     landsAnyway = false;
+    createError = () => new Error("429 too many requests");
     const refused = await delegate({ category: "git" });
     assert.equal(refused.isError, true);
-    assert.equal(refused.text.match(/request timed out/g).length >= 3, true);
+    assert.equal(refused.text.match(/^- \S+: 429 too many requests$/gm).length, 3);
+    assert.doesNotMatch(refused.text, /쿼터 풀/);
 
     // create_agent로 만든 작업자는 완료로 잘못 알려진 오류만 바로잡고, Studio 작업자는 건드리지 않습니다.
     const count = sent.length;
@@ -1915,6 +1968,45 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
     assert.equal(sent.length, count);
     await end("direct", "⚠ INTERNAL (code 500): x");
     assert.equal(sent.length, count + 1);
+
+    // 작업자를 조회하지 못해도 결과는 알리고, Studio 작업자에는 끼어들지 않습니다.
+    for (const [agentId, labels] of [
+      [worker.agentId, worker.labels],
+      ["studio", agents.get("studio").labels],
+    ]) {
+      await hooks.get("agent.open.before")(
+        {
+          request: {
+            purpose: "interactive", reason: "create", agentId, workspaceId: "wks_test", provider: "antigravity",
+            background: false, labels, capabilities: {}, tools: [],
+          },
+        },
+        { paseo },
+      );
+    }
+    lookupFails = true;
+    await end(worker.agentId, "검증: 통과 — 확인");
+    assert.equal(sent.length, count + 2);
+    await end("studio", "⚠ INTERNAL (code 500): x");
+    assert.equal(sent.length, count + 2);
+    lookupFails = false;
+
+    // 생성 중인 GPU 작업의 자리는 같은 대화의 다른 배정 요청이 풀 수 없습니다.
+    let finishCreate;
+    createError = () => null;
+    const create = paseo.agents.create;
+    paseo.agents.create = (options) =>
+      new Promise((resolve) => (finishCreate = resolve)).then(() => create(options));
+    const generating = delegate({ category: "image-generate" });
+    while (!finishCreate) await new Promise((resolve) => setTimeout(resolve, 5));
+    const resolveTool = opened.tools.find((t) => t.name === "resolve_orchestrator_route");
+    const stolen = await resolveTool.execute(
+      { category: "image-generate", taskSummary: "그림", excludeCandidates: ["x/y"] },
+      { agent: main, paseo },
+    );
+    assert.equal(stolen.structuredContent.code, "gpu_busy");
+    finishCreate();
+    assert.equal((await generating).isError, undefined);
 
     await hooks.get("agent.permission.before")(
       { agent: { id: worker.agentId, title: "로그인 수정", parentAgentId: "main" }, request: { name: "Bash" } },
@@ -1939,6 +2031,36 @@ test("37. v6은 기본 순위를 그대로 쓰던 작업만 새 순위로 옮긴
   assert.deepEqual(files.candidates, customFiles.candidates);
   assert.deepEqual(coding.candidates.map((c) => c.provider), ["claude", "antigravity", "codex", "antigravity"]);
   assert.deepEqual(web.candidates, pick("ui-web").candidates);
+  const customPool = { ...oldGit, candidates: [{ ...haiku, quotaPool: "other" }, helium, sonnet] };
+  const [keptPool] = migrateOrchestratorSettings({ ...v5, categories: [customPool] }, 5).categories;
+  assert.deepEqual(keptPool.candidates, customPool.candidates);
   // 새 순위를 받은 뒤 사용자가 되돌린 값은 다시 바꾸지 않습니다.
   assert.deepEqual(migrateOrchestratorSettings(v5, 6).categories[0].candidates, oldGit.candidates);
+});
+
+test("38. 배정이 같은 모델만 되풀이해도 생성 시도를 멈춘다", async () => {
+  const { candidateSchema } = requireCjs(path.join(outDir, "shared", "orchestrator.js"));
+  const parsed = candidateSchema.parse({ provider: "claude", model: "claude-opus-5-6 ", modeId: "auto" });
+  assert.equal(parsed.model, "claude-opus-5-6");
+
+  const { delegateTask } = requireCjs(path.join(outDir, "server", "delegate.js"));
+  const released = [];
+  let attempts = 0;
+  const paseo = {
+    agents: {
+      create: async () => {
+        attempts += 1;
+        throw new Error("refused");
+      },
+      ref: () => ({ refresh: async () => null }),
+    },
+  };
+  const result = await delegateTask(
+    { category: "coding", title: "x", instructions: "y" },
+    { agent: { id: "main", cwd: "C:/work" }, paseo },
+    { assign: async () => ({ result: route("coding") }), release: (...args) => released.push(args) },
+  );
+  assert.equal(result.isError, true);
+  assert.equal(attempts, 1);
+  assert.deepEqual(released, [["rt_test", "refused"], ["rt_test"]]);
 });

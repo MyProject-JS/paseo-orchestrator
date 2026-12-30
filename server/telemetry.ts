@@ -22,6 +22,7 @@ interface InternalStats {
   lastError: string | null;
   lastStatusAtMs: number | null;
   cooldownUntilMs: number | null;
+  restedAtMs: number | null;
 }
 
 const DEFAULT_FAILURE_THRESHOLD = 3;
@@ -29,14 +30,19 @@ const DEFAULT_COOLDOWN_MS = 30 * 60_000; // 30분
 const QUOTA_ERROR_COOLDOWN_MS = 10 * 60_000; // 10분
 
 const POOL_EXHAUSTED_PATTERN =
-  /ai credits balance is too low|usage limit|quota exceeded|insufficient_quota|resource_exhausted/i;
+  /ai credits balance is too low|usage limit|quota exceeded|exceeded your (?:current )?quota|insufficient_quota/i;
 // 순간적인 호출 제한은 모델마다 따로 걸리므로 지갑 전체를 쉬게 하지 않습니다.
-const RATE_LIMIT_PATTERN = /rate limit|too many requests|\b429\b/i;
+const RATE_LIMIT_PATTERN = /rate limit|too many requests|resource_exhausted|\b429\b/i;
 const MODEL_REFUSED_PATTERN =
   /unknown model|model\b[^\n]{0,80}\b(?:not (?:found|available|supported)|does not exist)|not_found \(code 404\)/i;
 
-export const isQuotaError = (message: string) =>
-  POOL_EXHAUSTED_PATTERN.test(message) || RATE_LIMIT_PATTERN.test(message);
+/** 같은 지갑의 다른 모델도 쓸 수 없게 된 오류라면 그 지갑을 돌려줍니다. */
+export function exhaustedPoolOf(providerModel: string, message: string): ResolvedQuotaPool | null {
+  const pool = poolOf(providerModel);
+  // Fable은 전용 주간 한도가 따로 있어 같은 지갑의 다른 모델까지 막지 않습니다.
+  const ownLimit = providerModel.toLowerCase().includes("fable");
+  return POOL_EXHAUSTED_PATTERN.test(message) && pool !== "other" && !ownLimit ? pool : null;
+}
 
 function poolOf(providerModel: string): ResolvedQuotaPool {
   const [provider = "", model = ""] = providerModel.split(/\/(.*)/);
@@ -63,6 +69,10 @@ export class WorkerHealthTracker {
   /** 이미 추적 등록된 워커인지 확인합니다. */
   hasWorker(agentId: string): boolean {
     return this.workers.has(agentId);
+  }
+
+  modelOf(agentId: string): string | undefined {
+    return this.workers.get(agentId);
   }
 
   /** 워커의 실제 모델을 기록합니다(최대 300건 유지). */
@@ -115,11 +125,14 @@ export class WorkerHealthTracker {
       entry.unverifiedCount += 1;
     }
     entry.consecutiveFailures = 0;
-    entry.cooldownUntilMs = null;
+    // 쉬기 전에 시작한 턴의 성공은 회복의 근거가 아닙니다.
+    const startedAfter = (sinceMs: number) => startedAtMs !== undefined && startedAtMs > sinceMs;
+    if (startedAfter(entry.restedAtMs ?? 0)) {
+      entry.cooldownUntilMs = null;
+    }
     const pool = poolOf(providerModel);
     const resting = this.restingPools.get(pool);
-    // 한도가 떨어지기 전에 시작한 턴의 성공은 회복의 근거가 아닙니다.
-    if (resting && startedAtMs !== undefined && startedAtMs > resting.sinceMs) {
+    if (resting && startedAfter(resting.sinceMs)) {
       this.restingPools.delete(pool);
     }
   }
@@ -135,13 +148,12 @@ export class WorkerHealthTracker {
 
     const rest = (durationMs: number) => {
       entry.cooldownUntilMs = Math.max(entry.cooldownUntilMs ?? 0, nowMs + durationMs);
+      entry.restedAtMs = nowMs;
     };
-    if (isQuotaError(message)) {
+    if (POOL_EXHAUSTED_PATTERN.test(message) || RATE_LIMIT_PATTERN.test(message)) {
       rest(QUOTA_ERROR_COOLDOWN_MS);
-      const pool = poolOf(providerModel);
-      // Fable은 전용 주간 한도가 따로 있어 같은 지갑의 다른 모델까지 쉬게 하지 않습니다.
-      const ownLimit = providerModel.toLowerCase().includes("fable");
-      if (POOL_EXHAUSTED_PATTERN.test(message) && pool !== "other" && !ownLimit) {
+      const pool = exhaustedPoolOf(providerModel, message);
+      if (pool) {
         this.restingPools.set(pool, { sinceMs: nowMs, untilMs: nowMs + QUOTA_ERROR_COOLDOWN_MS, lastError });
       }
     } else if (MODEL_REFUSED_PATTERN.test(message) || entry.consecutiveFailures >= this.failureThreshold) {
@@ -245,6 +257,7 @@ export class WorkerHealthTracker {
         lastError: null,
         lastStatusAtMs: null,
         cooldownUntilMs: null,
+        restedAtMs: null,
       };
       this.stats.set(providerModel, existing);
     }

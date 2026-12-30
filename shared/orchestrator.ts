@@ -26,8 +26,8 @@ export type ResolvedQuotaPool = Exclude<QuotaPool, "auto">;
 
 /** 단일 모델 후보 설정 스키마. */
 export const candidateSchema = z.object({
-  provider: z.string().min(1),
-  model: z.string().min(1),
+  provider: z.string().trim().min(1),
+  model: z.string().trim().min(1),
   modeId: z.string().min(1),
   thinkingOptionId: z.string().optional(),
   quotaPool: quotaPoolSchema.default("auto"),
@@ -472,7 +472,11 @@ export const orchestratorSettingsSchema = z.object({
 export type OrchestratorSettingsValues = z.infer<typeof orchestratorSettingsSchema>;
 
 const chainKey = (candidates: readonly OrchestratorCandidate[]): string =>
-  candidates.map((c) => [c.provider, c.model, c.modeId, c.thinkingOptionId ?? ""].join("/")).join(" ");
+  candidates
+    .map((c) =>
+      [c.provider, c.model, c.modeId, c.thinkingOptionId ?? "", inferQuotaPool(c.provider, c.model, c.quotaPool)].join("/"),
+    )
+    .join(" ");
 
 /** v5에서 v6로 바뀐 작업의 이전 기본 순위. */
 const V5_CHAINS: Readonly<Record<string, OrchestratorCandidate[]>> = {
