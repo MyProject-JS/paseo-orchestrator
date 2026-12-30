@@ -1193,7 +1193,6 @@ test("24. 도구를 붙일 수 없는 프로바이더는 건너뛰고, 이미 �
   };
   const native = route("blender-3d", options);
   assert.equal(native.createAgentArgs.provider, "claude/claude-opus-5-6");
-  assert.equal(native.createAgentArgs.labels["orchestra.tools"], "blender");
   assert.match(native.briefPrefix, /전용 도구: blender/);
 
   const blocked = route("blender-3d", {
@@ -1224,6 +1223,17 @@ test("25. 코드 검수는 작성자와 다른 회사 모델을 먼저 고르고
   });
   assert.equal(onlySameVendor.createAgentArgs.provider, "claude/claude-opus-5-6");
   assert.match(onlySameVendor.warnings.join(), /독립된 검수로 보기 어렵습니다/);
+
+  // 다른 회사 모델의 한도가 임계치 아래여도 남아 있으면 같은 회사보다 먼저 씁니다.
+  const lowQuota = route("code-review", {
+    authorModels: ["claude/claude-opus-5-6"],
+    quotaSummaries: [
+      { pool: "gemini", label: "", status: "available", sessionRemainingPct: 5, weeklyRemainingPct: 50 },
+      { pool: "claude", label: "", status: "available", sessionRemainingPct: 80, weeklyRemainingPct: 80 },
+    ],
+  });
+  assert.equal(lowQuota.createAgentArgs.provider, "antigravity/gemini-4-neon");
+  assert.doesNotMatch(lowQuota.warnings.join(), /독립된 검수/);
 
   // 검수 카테고리가 아니면 작성자 정보가 순위를 바꾸지 않습니다.
   assert.equal(route("coding", { authorModels: ["claude/claude-opus-5-6"] }).rank, 1);
@@ -1260,8 +1270,9 @@ test("28. 하네스 설정을 읽어 도구 등록부를 만들고, 빈 파일·
   };
   const registry = await loadToolServerRegistry([
     { provider: "claude", file: write("claude.json", JSON.stringify({ mcpServers: { blender: BLENDER, off: { command: "x", disabled: true } } })) },
-    { provider: "antigravity", file: write("agy.json", JSON.stringify({ mcpServers: { blender: { command: "other" }, docs: { serverUrl: "https://example.com/mcp" } } })) },
+    { provider: "antigravity", file: write("agy.json", JSON.stringify({ mcpServers: { blender: { command: "other" }, docs: { url: "", serverUrl: "https://example.com/mcp" }, "": { command: "x" } } })) },
     { provider: "empty", file: write("empty.json", "") },
+    { provider: "null", file: write("null.json", JSON.stringify({ mcpServers: null })) },
     { provider: "broken", file: write("broken.json", "{") },
     { provider: "none", file: path.join(tmpDir, "missing.json") },
   ]);
@@ -1327,10 +1338,17 @@ test("29. 워커 세션에 도구를 붙이고, retryOf와 작성자 추적이 �
     );
 
   try {
-    const worker = { labels: { "orchestra.role": "worker", "orchestra.tools": "blender" } };
+    const worker = { labels: { "orchestra.role": "worker", "orchestra.category": "blender-3d" } };
     const attached = await open({ ...worker, agentId: "w1", mcpServers: { keep: BLENDER } });
     assert.deepEqual(attached.mcpServers, { keep: BLENDER, blender: BLENDER });
     assert.deepEqual((await open({ ...worker, agentId: "w2", provider: "claude" })).mcpServers, {});
+    const offWorkspace = await open({ ...worker, agentId: "w4", workspaceId: "wks_off" });
+    assert.deepEqual(offWorkspace.mcpServers, {});
+    const forged = await open({
+      labels: { ...worker.labels, "orchestra.category": "coding", "orchestra.tools": "blender" },
+      agentId: "w5",
+    });
+    assert.deepEqual(forged.mcpServers, {});
     const unsupported = await open({
       ...worker,
       agentId: "w3",
@@ -1367,9 +1385,53 @@ test("29. 워커 세션에 도구를 붙이고, retryOf와 작성자 추적이 �
     const foreign = await call({ category: "coding", retryOf: first.structuredContent.routeId }, "other");
     assert.equal(foreign.isError, true);
 
-    // Claude와 Gemini가 모두 작성에 참여했으면 어느 쪽도 독립 검수자가 아니므로 경고합니다.
-    const review = await call({ category: "code-review" });
-    assert.match(review.text, /독립된 검수로 보기 어렵습니다/);
+    const mismatched = await call({ category: "debug", retryOf: first.structuredContent.routeId });
+    assert.equal(mismatched.isError, true);
+
+    // 소진된 지갑은 이후 재시도에도 이어집니다.
+    const quotaRetry = await call({
+      category: "coding",
+      retryOf: first.structuredContent.routeId,
+      failedQuotaPools: ["gemini"],
+    });
+    assert.equal(provider(quotaRetry), "antigravity/claude-sonnet-5-5");
+    const afterQuota = await call({ category: "coding", retryOf: quotaRetry.structuredContent.routeId });
+    assert.match(JSON.stringify(afterQuota.structuredContent.skipped), /쿼터 풀\(gemini\) 소진/);
+
+    // 일반 세션에서 확인한 도구 미지원 정보가 다음 배정에 반영됩니다.
+    const gpuRetry = await call({
+      category: "blender-3d",
+      excludeCandidates: ["claude/claude-opus-5-6"],
+    }, "tools");
+    assert.equal(gpuRetry.isError, undefined);
+    await open({
+      agentId: "plain",
+      provider: "antigravity",
+      capabilities: { tools: true, appendSystemPrompt: true, mcpServers: false },
+    });
+    const skipped = await call({
+      category: "blender-3d",
+      retryOf: gpuRetry.structuredContent.routeId,
+    }, "tools");
+    assert.match(JSON.stringify(skipped.structuredContent.skipped), /붙일 수 없음/);
+
+    // 화면 작업을 맡긴 적이 있으면 작성자를 추측하지 않고 되묻습니다.
+    await call({ category: "ui-web" }, "delegator");
+    const unclear = await call({ category: "code-review" }, "delegator");
+    assert.equal(unclear.isError, true);
+    assert.match(unclear.text, /authorModels[\s\S]*claude\/claude-opus-5-6/);
+    const review = await call(
+      { category: "code-review", authorModels: ["antigravity/gemini-4-neon"] },
+      "delegator",
+    );
+    assert.equal(provider(review), "claude/claude-opus-5-6");
+
+    // GPU 작업 두 건을 동시에 요청해도 한 건만 배정합니다.
+    const parallel = await Promise.all([
+      call({ category: "blender-3d" }, "p1"),
+      call({ category: "image-generate" }, "p2"),
+    ]);
+    assert.deepEqual(parallel.map((r) => r.structuredContent.ok).sort(), [false, true]);
     const solo = await call({ category: "code-review" }, "solo");
     assert.equal(provider(solo), "antigravity/gemini-4-neon");
   } finally {

@@ -30,7 +30,7 @@ const rawServerSchema = z.object({
   disabled: z.boolean().optional(),
 });
 const harnessConfigSchema = z.object({
-  mcpServers: z.record(z.string(), z.unknown()).optional(),
+  mcpServers: z.record(z.string(), z.unknown()).nullish(),
 });
 
 /** 실행 정보를 플러그인 설정에 복사하지 않고, 각 하네스의 사용자 설정을 원본으로 씁니다. */
@@ -51,7 +51,7 @@ function toServerConfig(raw: unknown): ToolServerConfig | null {
   if (command) {
     return { type: "stdio", command, args, env };
   }
-  const url = parsed.data.url ?? parsed.data.serverUrl;
+  const url = parsed.data.url || parsed.data.serverUrl;
   return url ? { type: type === "sse" ? "sse" : "http", url, headers } : null;
 }
 
@@ -66,9 +66,9 @@ async function readSource(source: ToolServerSource): Promise<Array<[string, Tool
     return [];
   }
   try {
-    const { mcpServers = {} } = harnessConfigSchema.parse(JSON.parse(text.replace(/^\uFEFF/, "")));
-    return Object.entries(mcpServers).flatMap(([name, raw]) => {
-      const config = toServerConfig(raw);
+    const { mcpServers } = harnessConfigSchema.parse(JSON.parse(text.replace(/^\uFEFF/, "")));
+    return Object.entries(mcpServers ?? {}).flatMap(([name, raw]) => {
+      const config = name ? toServerConfig(raw) : null;
       return config ? [[name, config] as [string, ToolServerConfig]] : [];
     });
   } catch {

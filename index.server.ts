@@ -24,9 +24,8 @@ import {
 import { recommendCategoryRankings } from "./shared/auto-rank";
 import {
   matchCategory,
-  parseToolServersLabel,
+  producesReviewableWork,
   resolveCandidateForCategory,
-  TOOL_SERVERS_LABEL,
   type ProviderAvailabilityMap,
 } from "./server/resolve";
 import { loadToolServerRegistry, selectToolServers } from "./server/tool-servers";
@@ -270,35 +269,62 @@ export default function contribute(server: PluginServerContext) {
     string,
     {
       callerAgentId: string;
+      categoryId: string;
       categoryLabel: string;
-      producesCode: boolean;
+      producesReviewableWork: boolean;
       rank: number;
       fallbackReason?: string;
       providerModel: string;
       excludedCandidates: string[];
+      failedQuotaPools: string[];
       authorModels?: string[];
     }
   >();
 
-  // 작성자를 알려 주지 않으면 호출한 모델과, 그 모델이 코드 작업을 맡긴 워커를 작성자로 봅니다.
-  const inferAuthorModels = async (
+  const readCachedSettings = async (): Promise<OrchestratorSettingsValues | null> => {
+    if (!cachedSettings) {
+      const loaded = await settings.read();
+      if (loaded.status === "ready") {
+        cachedSettings = loaded.values;
+      }
+    }
+    return cachedSettings;
+  };
+
+  // 라벨은 호출자가 바꿀 수 있으므로, 붙일 도구는 켜진 워크스페이스의 현재 카테고리 설정에서만 정합니다.
+  const readAllowedToolServers = async (request: {
+    workspaceId: string | null;
+    labels: Readonly<Record<string, string>>;
+  }): Promise<string[]> => {
+    const values = await readCachedSettings();
+    if (!values || !isOrchestratorActiveForWorkspace(values, request.workspaceId)) {
+      return [];
+    }
+    const categoryId = request.labels["orchestra.category"];
+    return values.categories.find((category) => category.id === categoryId)?.toolServers ?? [];
+  };
+
+  const readCallerModel = async (
     agent: AgentToolContext["agent"],
     paseo: AgentToolContext["paseo"],
-  ): Promise<string[]> => {
-    let callerModel = agent.provider;
+  ): Promise<string | null> => {
     try {
       const snapshot = (await paseo.agents.ref(agent.id).refresh())?.agent;
-      if (snapshot?.model) {
-        callerModel = `${snapshot.provider}/${snapshot.model}`;
-      }
+      const model = snapshot?.runtimeInfo?.model ?? snapshot?.model;
+      return snapshot && model ? `${snapshot.provider}/${model}` : null;
     } catch (error) {
       console.error("[paseo-orchestrator] 호출 모델 조회 실패:", error);
+      return null;
     }
-    const workerModels = [...recentRoutes.values()]
-      .filter((route) => route.callerAgentId === agent.id && route.producesCode)
-      .map((route) => route.providerModel);
-    return [...new Set([callerModel, ...workerModels])];
   };
+
+  const findDelegatedAuthors = (callerAgentId: string): string[] => [
+    ...new Set(
+      [...recentRoutes.values()]
+        .filter((route) => route.callerAgentId === callerAgentId && route.producesReviewableWork)
+        .map((route) => route.providerModel),
+    ),
+  ];
 
   // 만료된 예약을 정리하는 내부 도우미
   const pruneExpiredReservations = (nowMs: number) => {
@@ -473,7 +499,7 @@ export default function contribute(server: PluginServerContext) {
         .array(z.string())
         .optional()
         .describe(
-          "검수 작업일 때, 검수할 결과물을 만든 provider/model 목록(예: antigravity/gemini-4-neon). 작성자와 다른 회사 모델을 먼저 배정합니다. 비우면 호출한 모델과 최근 코드 작업을 맡긴 워커를 작성자로 봅니다.",
+          "검수 작업일 때, 검수할 결과물을 만든 provider/model 목록(예: antigravity/gemini-4-neon). 작성자와 다른 회사 모델을 먼저 배정합니다. 직접 만든 결과물이면 비워도 되고, 다른 모델에 맡긴 적이 있으면 꼭 적으세요.",
         ),
     }),
     async execute(input, { agent, paseo }) {
@@ -525,10 +551,14 @@ export default function contribute(server: PluginServerContext) {
 
       // 직전 create_agent가 실패해 같은 에이전트가 재시도하는 경우 본인 이전 예약만 먼저 해제합니다.
       const previousRoute = input.retryOf ? recentRoutes.get(input.retryOf) : undefined;
-      if (input.retryOf && previousRoute?.callerAgentId !== agent.id) {
+      if (
+        input.retryOf &&
+        (previousRoute?.callerAgentId !== agent.id ||
+          previousRoute.categoryId !== resolvedCategoryId)
+      ) {
         return {
           isError: true,
-          text: `이전 배정 기록(${input.retryOf})을 찾지 못했습니다. retryOf를 빼고 excludeCandidates에 이미 시도한 provider/model을 넣어 다시 호출하세요.`,
+          text: `이 카테고리의 이전 배정 기록(${input.retryOf})을 찾지 못했습니다. retryOf를 빼고 excludeCandidates에 이미 시도한 provider/model을 넣어 다시 호출하세요.`,
         };
       }
       const excludeCandidates = [
@@ -537,9 +567,43 @@ export default function contribute(server: PluginServerContext) {
           ? [...previousRoute.excludedCandidates, previousRoute.providerModel]
           : []),
       ];
+      const failedQuotaPools = [
+        ...(input.failedQuotaPools ?? []),
+        ...(previousRoute?.failedQuotaPools ?? []),
+      ];
+
+      let authorModels: string[] | undefined;
+      if (
+        (matched.kind === "exact" || matched.kind === "single") &&
+        matched.category.crossVendorReview
+      ) {
+        authorModels = input.authorModels?.length
+          ? input.authorModels
+          : previousRoute?.authorModels;
+        if (!authorModels) {
+          const delegated = findDelegatedAuthors(agent.id);
+          const callerModel = await readCallerModel(agent, paseo);
+          if (delegated.length > 0 || !callerModel) {
+            return {
+              isError: true,
+              text: [
+                "검수할 결과물을 누가 만들었는지 확정할 수 없습니다. authorModels에 실제로 만든 provider/model을 넣어 다시 호출하세요.",
+                `- 이 대화의 모델: ${callerModel ?? "확인하지 못함"}`,
+                `- 작업을 맡긴 모델: ${delegated.join(", ") || "없음"}`,
+              ].join("\n"),
+            };
+          }
+          authorModels = [callerModel];
+        }
+      }
+
+      if (input.retryOf) {
+        pendingReservations.delete(input.retryOf);
+      }
       const isRetryCall =
-        excludeCandidates.length > 0 ||
-        (input.failedQuotaPools && input.failedQuotaPools.length > 0);
+        !input.retryOf &&
+        ((input.excludeCandidates && input.excludeCandidates.length > 0) ||
+          (input.failedQuotaPools && input.failedQuotaPools.length > 0));
       if (isRetryCall) {
         for (const [existingRouteId, resv] of pendingReservations.entries()) {
           if (
@@ -605,15 +669,6 @@ export default function contribute(server: PluginServerContext) {
         }
       }
 
-      const needsAuthors =
-        (matched.kind === "exact" || matched.kind === "single") &&
-        matched.category.crossVendorReview;
-      const authorModels = needsAuthors
-        ? input.authorModels?.length
-          ? input.authorModels
-          : (previousRoute?.authorModels ?? (await inferAuthorModels(agent, paseo)))
-        : undefined;
-
       const routeId = `rt_${randomUUID().slice(0, 8)}`;
       const result = resolveCandidateForCategory({
         settings: values,
@@ -629,7 +684,7 @@ export default function contribute(server: PluginServerContext) {
         agentListFailed,
         inputFiles: input.inputFiles,
         excludeCandidates,
-        failedQuotaPools: input.failedQuotaPools,
+        failedQuotaPools,
         authorModels,
         toolRegistry,
         toolUnsupportedProviders,
@@ -677,11 +732,13 @@ export default function contribute(server: PluginServerContext) {
       recentRoutes.set(routeId, {
         callerAgentId: agent.id,
         categoryLabel: result.category.label,
-        producesCode: result.category.verification === "code",
+        categoryId: result.category.id,
+        producesReviewableWork: producesReviewableWork(result.category),
         rank: result.rank,
         fallbackReason: result.fallbackReason,
         providerModel: result.createAgentArgs.provider,
         excludedCandidates: excludeCandidates,
+        failedQuotaPools,
         authorModels,
       });
 
@@ -876,6 +933,12 @@ export default function contribute(server: PluginServerContext) {
         return undefined;
       }
 
+      if (request.capabilities.mcpServers === false) {
+        toolUnsupportedProviders.add(request.provider);
+      } else if (request.capabilities.mcpServers) {
+        toolUnsupportedProviders.delete(request.provider);
+      }
+
       const isWorkerLabel = request.labels["orchestra.role"] === "worker";
       if (isWorkerLabel) {
         knownWorkerIds.add(request.agentId);
@@ -907,22 +970,12 @@ export default function contribute(server: PluginServerContext) {
       // 자기 자신이 워커이거나 부모가 워커인 경우 배정 도구를 절대 붙이지 않습니다.
       if (isWorkerLabel || parentIsWorker) {
         knownWorkerIds.add(request.agentId);
-        const toolNames = isWorkerLabel
-          ? parseToolServersLabel(request.labels[TOOL_SERVERS_LABEL])
-          : [];
+        const toolNames = isWorkerLabel ? await readAllowedToolServers(request) : [];
         const existingServers = request.mcpServers ?? {};
-        const supportsTools = request.capabilities.mcpServers === true;
-        if (toolNames.length > 0) {
-          if (supportsTools) {
-            toolUnsupportedProviders.delete(request.provider);
-          } else {
-            toolUnsupportedProviders.add(request.provider);
-          }
-        }
         const { attach, missing } = selectToolServers({
           names: toolNames,
           provider: request.provider,
-          supported: supportsTools,
+          supported: request.capabilities.mcpServers === true,
           registry: toolNames.length > 0 ? await loadToolServerRegistry() : new Map(),
           existing: existingServers,
         });
@@ -953,15 +1006,8 @@ export default function contribute(server: PluginServerContext) {
       }
 
       // 메모리 캐시 우선 확인(옵트인 밖 워크스페이스 대기 시간 0)
-      if (!cachedSettings) {
-        const loaded = await settings.read();
-        if (loaded.status !== "ready") {
-          return undefined;
-        }
-        cachedSettings = loaded.values;
-      }
-
-      if (!isOrchestratorActiveForWorkspace(cachedSettings, request.workspaceId)) {
+      const values = await readCachedSettings();
+      if (!values || !isOrchestratorActiveForWorkspace(values, request.workspaceId)) {
         return undefined;
       }
 

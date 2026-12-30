@@ -375,6 +375,10 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
 
   for (const item of orderedCandidates) {
     const { candidate, rank, providerModel, sameVendor } = item;
+    // 독립된 검수가 한도 여유보다 중요하므로, 한도가 조금 남은 다른 회사 모델이 있으면 그 모델을 씁니다.
+    if (sameVendor && thresholdFallback && !thresholdFallback.sameVendor) {
+      break;
+    }
     const pool = inferQuotaPool(candidate.provider, candidate.model, candidate.quotaPool);
 
     if (excludedSet.has(providerModel.toLowerCase())) {
@@ -519,7 +523,10 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
     if (thresholdFallback.sameVendor) {
       warnings.push(SAME_VENDOR_WARNING);
     }
-    const otherSkipped = skipped.filter((entry) => entry.rank !== thresholdFallback.rank);
+    const otherSkipped = [
+      ...sameVendorSkips(thresholdFallback),
+      ...skipped.filter((entry) => entry.rank !== thresholdFallback.rank),
+    ];
     return buildSuccessResult({
       routeId: input.routeId,
       category,
@@ -529,7 +536,7 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
       workspaceId: input.workspaceId,
       inputFiles: input.inputFiles,
       skipped: otherSkipped,
-      fallbackReason: `모든 후보가 임계치 미만이어서 잔여량이 남아 있는 ${thresholdFallback.rank}순위 백업 선택 (${thresholdFallback.reason})`,
+      fallbackReason: `임계치를 넘는 ${thresholdFallback.sameVendor || authorVendors.size === 0 ? "" : "다른 회사 "}후보가 없어 잔여량이 남아 있는 ${thresholdFallback.rank}순위 백업 선택 (${thresholdFallback.reason})`,
       warnings,
     });
   }
@@ -540,6 +547,11 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
     message: `"${category.label}" 카테고리의 모든 후보가 현재 사용 불가 또는 한도 소진 상태입니다.`,
     skipped,
   };
+}
+
+/** 나중에 코드 검수 대상이 될 수 있는 결과물을 만드는 작업인지 판별합니다. */
+export function producesReviewableWork(category: OrchestratorCategory): boolean {
+  return category.verification === "code" || category.verification === "visual";
 }
 
 function buildNextSteps(
@@ -556,19 +568,12 @@ function buildNextSteps(
       `워커 답변의 마지막 "검증:" 줄과 근거를 확인하세요. 실패·미실시이거나 근거가 없으면 완료로 처리하지 말고, 남은 문제와 이미 바뀐 파일을 지시문에 적어 retryOf "${routeId}"로 다음 순위에 넘기세요. 전용 도구나 프로그램이 꺼져 있는 문제라면 모델을 바꾸지 말고 사용자에게 알리세요.`,
     );
   }
-  if (category.verification === "code") {
+  if (producesReviewableWork(category)) {
     steps.push(
       `이 결과를 검수에 맡길 때는 authorModels에 "${providerModel}"을 넣어 다른 회사 모델이 배정되게 하세요.`,
     );
   }
   return steps.map((step, index) => `${index + 1}. ${step}`);
-}
-
-/** 워커 세션을 열 때 붙일 도구 서버 이름을 전달하는 라벨. */
-export const TOOL_SERVERS_LABEL = "orchestra.tools";
-
-export function parseToolServersLabel(value = ""): string[] {
-  return value.split(",").map((name) => name.trim()).filter(Boolean);
 }
 
 function buildSuccessResult(params: {
@@ -599,9 +604,6 @@ function buildSuccessResult(params: {
     "orchestra.rank": String(params.rank),
     "orchestra.route": params.routeId,
   };
-  if (params.category.toolServers.length > 0) {
-    labels[TOOL_SERVERS_LABEL] = params.category.toolServers.join(",");
-  }
   if (params.fallbackReason) {
     labels["orchestra.fallback"] = params.fallbackReason.slice(0, 180);
   }
