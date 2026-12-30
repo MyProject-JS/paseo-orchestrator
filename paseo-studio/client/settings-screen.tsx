@@ -4,8 +4,8 @@ import {
   ScrollView,
   SettingsCard,
   SettingsSection,
+  SettingsRow,
   SettingsSelect,
-  SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { Text } from "react-native";
 import { studioSettings, type StudioSettings } from "../shared/studio";
@@ -51,12 +51,9 @@ export function StudioSettingsScreen({ theme }: PluginSurfaceProps) {
     <ScrollView>
       <SettingsSection title="Studio">
         <SettingsCard>
-          <SettingsSwitch
-            label="큰 제작 요청을 팀으로 나누기"
-            hint="새로 열거나 다시 연 대화부터 적용됩니다. 승인하기 전에는 하위 에이전트를 실행하지 않습니다."
-            value={values.enabled}
-            disabled={saving}
-            onValueChange={(enabled) => update({ enabled })}
+          <SettingsRow
+            label={`켜진 워크스페이스 ${values.enabledWorkspaceIds.length}개`}
+            hint="기본은 꺼짐입니다. 대화 입력창 위의 Studio 버튼으로 워크스페이스마다 켜고 끕니다."
           />
           {NUMERIC_SETTINGS.map(({ key, label, hint, options }) => (
             <SettingsSelect

@@ -2,8 +2,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  isActiveIn,
   projectActionRpc,
   projectFeed,
+  refreshAgentRpc,
   studioSettings,
   type Project,
   type StudioSettings,
@@ -42,7 +44,9 @@ export default function contribute(server: PluginServerContext) {
       }
     },
   });
-  const tools = createTools(engine, catalog);
+  const tools = createTools(engine, catalog, (workspaceId) => isActiveIn(currentSettings, workspaceId));
+  /** 응답이 끝나면 다시 열어야 하는 대화 */
+  const pendingRefresh = new Set<string>();
 
   const ready = Promise.all([
     store.loadAll().then((projects) => engine.restore(projects)),
@@ -125,7 +129,10 @@ export default function contribute(server: PluginServerContext) {
       }
       return { ...request, tools: [...request.tools, ...tools[role]] };
     }
-    if (parentId || request.background || !currentSettings.enabled || !request.capabilities.tools) {
+    // 끈 뒤에도 진행 중인 프로젝트는 마무리할 수 있게 도구를 남깁니다.
+    const active =
+      isActiveIn(currentSettings, request.workspaceId) || engine.hasOpenProject(request.agentId);
+    if (parentId || request.background || !active || !request.capabilities.tools) {
       return undefined;
     }
     return {
@@ -139,6 +146,14 @@ export default function contribute(server: PluginServerContext) {
 
   server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
     await connect(paseo);
+    // 응답 도중에 붙인 카드는 앱이 도구 사용 묶음과 함께 접으므로 응답이 끝난 뒤에 붙입니다.
+    const plan = engine.takeUnpostedPlan(agent.id);
+    if (plan) {
+      await gateway.postCard(plan);
+    }
+    if (pendingRefresh.has(agent.id) && (await gateway.reloadIfIdle(agent.id))) {
+      pendingRefresh.delete(agent.id);
+    }
     if (!engine.roleOf(agent.id)) {
       return;
     }
@@ -176,6 +191,21 @@ export default function contribute(server: PluginServerContext) {
       }
       throw error;
     }
+  });
+
+  server.handle(refreshAgentRpc, async ({ agentId }, { paseo }) => {
+    await connect(paseo);
+    const state = await settings.read();
+    if (state.status === "ready") {
+      currentSettings = state.values;
+    }
+    const applied = await gateway.reloadIfIdle(agentId);
+    if (applied) {
+      pendingRefresh.delete(agentId);
+    } else {
+      pendingRefresh.add(agentId);
+    }
+    return { applied };
   });
 
   server.handle(projectFeed, async ({ projectId }, { push, paseo }) => {

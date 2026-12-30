@@ -117,6 +117,23 @@ export class StudioEngine {
     );
   }
 
+  /** 아직 카드를 붙이지 않은 승인 대기 계획을 한 번만 돌려줍니다. */
+  takeUnpostedPlan(directorId: string): Project | null {
+    const project = this.latestFor(directorId);
+    if (project?.status !== "awaiting_approval" || project.cardPosted) {
+      return null;
+    }
+    project.cardPosted = true;
+    this.changed(project);
+    return project;
+  }
+
+  /** 총괄이 아직 마무리하지 않은 프로젝트가 있는지 확인합니다. */
+  hasOpenProject(directorId: string): boolean {
+    const status = this.latestFor(directorId)?.status;
+    return status === "awaiting_approval" || status === "running" || status === "integrating";
+  }
+
   roleOf(agentId: string): AgentRole | null {
     return this.locate(agentId)?.role ?? null;
   }
@@ -153,6 +170,7 @@ export class StudioEngine {
       directorId: director.id,
       directorModel: director.model,
       status: "awaiting_approval",
+      cardPosted: false,
       createdAt: Date.now(),
       closingSummary: null,
       departments: nodes.map((node) => ({

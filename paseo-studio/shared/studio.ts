@@ -120,6 +120,8 @@ export interface Project {
   directorId: string;
   directorModel: ModelChoice;
   status: ProjectStatus;
+  /** 승인 카드를 대화에 붙였는지 여부 */
+  cardPosted: boolean;
   createdAt: number;
   closingSummary: string | null;
   departments: Department[];
@@ -130,7 +132,8 @@ export const studioSettings = defineSettings({
   scope: "host",
   version: 1,
   schema: z.object({
-    enabled: z.boolean().default(true),
+    /** 사용자가 직접 켠 워크스페이스에서만 동작합니다. */
+    enabledWorkspaceIds: z.array(z.string()).default([]),
     maxConcurrent: z.number().int().min(1).max(12).default(4),
     maxAttempts: z.number().int().min(1).max(4).default(2),
     maxRounds: z.number().int().min(1).max(6).default(3),
@@ -138,6 +141,10 @@ export const studioSettings = defineSettings({
   }),
 });
 export type StudioSettings = z.infer<typeof studioSettings.schema>;
+
+export function isActiveIn(settings: StudioSettings, workspaceId: string | null): boolean {
+  return workspaceId !== null && settings.enabledWorkspaceIds.includes(workspaceId);
+}
 
 const viewStatusSchema = z.string();
 export const projectViewSchema = z.object({
@@ -185,6 +192,13 @@ export const projectActionRpc = defineRpc({
     action: z.enum(["approve", "discard", "cancel"]),
   }),
   output: z.object({ ok: z.boolean(), message: z.string() }),
+});
+
+/** 켜고 끈 결과를 이미 열린 대화에 적용합니다. 응답 중이면 끝난 뒤 적용하고 applied는 false입니다. */
+export const refreshAgentRpc = defineRpc({
+  name: "studio.refresh-agent",
+  input: z.object({ agentId: z.string() }),
+  output: z.object({ applied: z.boolean() }),
 });
 
 export const PROJECT_CARD_KIND = "studio-project";

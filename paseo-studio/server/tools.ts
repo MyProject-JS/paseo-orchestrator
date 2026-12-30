@@ -3,8 +3,6 @@ import { join } from "node:path";
 import { defineAgentTool, type AgentToolContext, type AgentToolResult } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  PROJECT_CARD_KIND,
-  PROJECT_CARD_VERSION,
   planInputSchema,
   reportInputSchema,
   taskInputSchema,
@@ -65,7 +63,11 @@ async function checkReportedFiles(cwd: string, ownedPaths: readonly string[], fi
   };
 }
 
-export function createTools(engine: StudioEngine, catalog: CategoryCatalog) {
+export function createTools(
+  engine: StudioEngine,
+  catalog: CategoryCatalog,
+  isActive: (workspaceId: string | null) => boolean,
+) {
   const proposePlan = defineAgentTool({
     name: "studio_propose_plan",
     title: "Studio 계획 제출",
@@ -74,20 +76,18 @@ export function createTools(engine: StudioEngine, catalog: CategoryCatalog) {
     input: planInputSchema,
     execute: (input, context) =>
       answer(async () => {
-        const { agent, paseo } = context;
-        const project = engine.propose(input, {
+        const { agent } = context;
+        if (!isActive(agent.workspaceId)) {
+          throw new StudioError(
+            "이 워크스페이스에서는 Studio가 꺼져 있습니다. 사용자가 입력창 위의 Studio 버튼으로 켜야 쓸 수 있습니다. 요청은 직접 처리하십시오.",
+          );
+        }
+        engine.propose(input, {
           id: agent.id,
           cwd: agent.cwd,
           model: await readModel(context),
         });
-        await paseo.agents.ref(agent.id).timeline.append({
-          type: "plugin",
-          id: project.id,
-          kind: PROJECT_CARD_KIND,
-          version: PROJECT_CARD_VERSION,
-          data: { projectId: project.id, title: project.title },
-        });
-        return "계획을 제출했습니다. 사용자에게 카드에서 승인하거나 수정할 점을 알려 달라고 안내하고 턴을 끝내십시오. 승인되기 전에는 직접 작업을 시작하지 마십시오.";
+        return "계획을 제출했습니다. 턴을 끝내면 답변 아래에 승인 카드가 나타납니다. 사용자에게 카드에서 승인하거나 수정할 점을 알려 달라고 안내하고 턴을 끝내십시오. 승인되기 전에는 직접 작업을 시작하지 마십시오.";
       }),
   });
 

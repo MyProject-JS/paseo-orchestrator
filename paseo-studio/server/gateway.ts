@@ -1,5 +1,5 @@
 import type { AgentToolContext } from "@getpaseo/plugin/server";
-import type { ModelChoice } from "../shared/studio";
+import { PROJECT_CARD_KIND, PROJECT_CARD_VERSION, type ModelChoice, type Project } from "../shared/studio";
 import type { AgentGateway, LaunchRequest } from "./engine";
 import { chooseModel, type CategoryCatalog, type ProviderState } from "./models";
 
@@ -94,6 +94,27 @@ export class PaseoGateway implements AgentGateway {
       return { state: "running" };
     }
     return { state: "idle", lastMessage: await this.lastMessage(agentId) };
+  }
+
+  async postCard(project: Project) {
+    await this.api().agents.ref(project.directorId).timeline.append({
+      type: "plugin",
+      id: project.id,
+      kind: PROJECT_CARD_KIND,
+      version: PROJECT_CARD_VERSION,
+      data: { projectId: project.id, title: project.title },
+    });
+  }
+
+  /** 쉬고 있는 대화만 다시 열어 도구 구성을 갱신합니다. */
+  async reloadIfIdle(agentId: string): Promise<boolean> {
+    const handle = this.api().agents.ref(agentId);
+    const agent = (await handle.refresh())?.agent;
+    if (agent?.status === "running" || agent?.status === "initializing" || (agent?.backgroundWork?.count ?? 0) > 0) {
+      return false;
+    }
+    await handle.reload();
+    return true;
   }
 
   async hasBackgroundWork(agentId: string): Promise<boolean> {

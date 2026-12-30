@@ -73,7 +73,7 @@ function setup({ settings = {}, models = ["p/a", "p/b", "p/c"], failLaunch = () 
   const sent = [];
   const stopped = [];
   const engine = new StudioEngine({
-    settings: () => ({ enabled: true, maxConcurrent: 4, maxAttempts: 2, maxRounds: 2, leadCategory: "", ...settings }),
+    settings: () => ({ enabledWorkspaceIds: [], maxConcurrent: 4, maxAttempts: 2, maxRounds: 2, leadCategory: "", ...settings }),
     describeCategories: () => "",
     onChange: () => {},
     gateway: {
@@ -141,6 +141,8 @@ test("승인하기 전에는 아무 에이전트도 실행하지 않는다", asy
   engine.pump();
   await tick();
   assert.equal(launched.length, 0);
+  assert.equal(engine.takeUnpostedPlan(DIRECTOR.id), project);
+  assert.equal(engine.takeUnpostedPlan(DIRECTOR.id), null);
   engine.discard(project.id);
   assert.throws(() => engine.approve(project.id), /승인을 기다리는/);
 });
@@ -349,16 +351,20 @@ test("플러그인은 총괄에게만 계획 도구를 붙이고 팀장의 직�
   assert.equal(typeof contribute, "function");
 
   const hooks = {};
+  const handlers = {};
+  let enabledWorkspaceIds = [];
   const cleanup = plugin({
     registerSettings: (definition) => ({
-      read: async () => ({ status: "ready", revision: "1", values: definition.schema.parse({}) }),
+      read: async () => ({ status: "ready", revision: "1", values: definition.schema.parse({ enabledWorkspaceIds }) }),
       subscribe: () => () => {},
     }),
     addHook: (name, handler) => {
       hooks[name] = handler;
       return () => {};
     },
-    handle: () => {},
+    handle: (contract, handler) => {
+      handlers[contract.name] = handler;
+    },
   });
   t.after(cleanup);
 
@@ -367,6 +373,7 @@ test("플러그인은 총괄에게만 계획 도구를 붙이고 팀장의 직�
       {
         request: {
           agentId: "new",
+          workspaceId: "ws-1",
           purpose: "interactive",
           reason: "create",
           labels: {},
@@ -379,6 +386,25 @@ test("플러그인은 총괄에게만 계획 도구를 붙이고 팀장의 직�
       { paseo: {} },
     );
   const names = (result) => result?.tools.map((tool) => tool.name);
+  assert.equal(await open({}), undefined);
+
+  const agent = { status: "running" };
+  let reloads = 0;
+  const paseo = {
+    agents: { ref: () => ({ refresh: async () => ({ agent }), reload: async () => void (reloads += 1) }) },
+  };
+  enabledWorkspaceIds = ["ws-1"];
+  assert.deepEqual(await handlers["studio.refresh-agent"]({ agentId: "new" }, { paseo }), { applied: false });
+  agent.status = "idle";
+  await hooks["agent.turn.after"]({ agent: { id: "new" }, outcome: { kind: "completed" } }, { paseo });
+  await hooks["agent.turn.after"]({ agent: { id: "new" }, outcome: { kind: "completed" } }, { paseo });
+  assert.equal(reloads, 1);
+  assert.equal(await open({ workspaceId: "ws-2" }), undefined);
+  assert.equal(await open({ workspaceId: null }), undefined);
+  assert.ok(names(await open({ agentId: "director", workspaceId: "ws-2", reason: "resume" })));
+  const [propose] = (await open({})).tools;
+  const refused = await propose.execute({}, { agent: { id: "new", workspaceId: "ws-2" }, paseo });
+  assert.match(refused.text, /꺼져 있습니다/);
   assert.deepEqual(names(await open({})), ["studio_propose_plan", "studio_status", "studio_request_fix", "studio_close"]);
   assert.deepEqual(names(await open({ agentId: "lead-1", reason: "resume" })), ["studio_submit_tasks", "studio_report"]);
   assert.equal(await open({ background: true }), undefined);
