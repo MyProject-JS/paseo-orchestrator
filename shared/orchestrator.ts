@@ -57,10 +57,36 @@ export function getUnattendedModeId(provider: string): string {
   if (normalized === "claude") {
     return "bypassPermissions";
   }
-  if (normalized === "antigravity") {
+  if (normalized === "antigravity" || normalized === "codex") {
     return "full-access";
   }
   return "auto";
+}
+
+/**
+ * 프로바이더가 실제 제공하는 모드 목록에서 무인 자동 승인 권한 모드를 선택합니다.
+ * SDK의 isUnattended 플래그를 최우선으로 사용하고, 없으면 프로바이더 기본값을 사용합니다.
+ */
+export function resolveUnattendedModeId(
+  provider: string,
+  modes?: ReadonlyArray<{ id: string; isUnattended?: boolean }>,
+  defaultModeId?: string | null,
+): string {
+  if (modes && modes.length > 0) {
+    const unattended = modes.find((mode) => mode.isUnattended === true);
+    if (unattended) {
+      return unattended.id;
+    }
+    const preferred = getUnattendedModeId(provider);
+    if (modes.some((mode) => mode.id === preferred)) {
+      return preferred;
+    }
+    if (defaultModeId && modes.some((mode) => mode.id === defaultModeId)) {
+      return defaultModeId;
+    }
+    return modes[0]!.id;
+  }
+  return getUnattendedModeId(provider);
 }
 
 // 프리셋 작성용 단축 함수: 모델이 정해지면 무인 권한 모드와 한도 지갑도 함께 정해집니다.
@@ -383,8 +409,8 @@ export const orchestratorSettingsSchema = z.object({
   enabled: z.boolean().default(true),
   // 안전을 위해 기본값은 OFF(사용자가 켠 워크스페이스에서만 동작)
   applyToAllWorkspaces: z.boolean().default(false),
-  // 안전을 위해 기본값은 현재 작업 워크스페이스만 ON(다른 프로젝트는 모두 OFF)
-  enabledWorkspaceIds: z.array(z.string()).default(["wks_93102c5285d18556"]),
+  // 안전을 위해 기본값은 비워 두고, 채팅창 위 '오케스트라' 버튼으로 원하는 워크스페이스만 ON
+  enabledWorkspaceIds: z.array(z.string()).default([]),
   // 세션(5시간) / 주간 잔여 한도 임계치(%)
   minSessionRemainingPct: z.number().min(0).max(95).default(10),
   minWeeklyRemainingPct: z.number().min(0).max(95).default(10),
@@ -556,7 +582,11 @@ export function getShortModelName(model: string): string {
     .replace(/^claude-/, "")
     .replace(/(\d)-(?=\d)/g, "$1.")
     .split("-")
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .map((word) =>
+      word.toLowerCase() === "gpt"
+        ? "GPT"
+        : word.charAt(0).toUpperCase() + word.slice(1),
+    )
     .join(" ");
 }
 
@@ -579,6 +609,11 @@ export const catalogModelOptionSchema = z.object({
   provider: z.string(),
   model: z.string(),
   label: z.string(),
+  description: z.string().optional(),
+  legacy: z.boolean().optional(),
+  isDefault: z.boolean().optional(),
+  isSelectable: z.boolean().optional(),
+  contextWindowMaxTokens: z.number().optional(),
   quotaPool: quotaPoolSchema,
   thinkingOptions: z.array(
     z.object({
@@ -598,6 +633,7 @@ export const catalogProviderInfoSchema = z.object({
     z.object({
       id: z.string(),
       label: z.string(),
+      isUnattended: z.boolean().optional(),
     }),
   ),
   defaultModeId: z.string().optional(),
@@ -618,6 +654,84 @@ export const quotaPoolSummarySchema = z.object({
   note: z.string().optional(),
 });
 export type QuotaPoolSummary = z.infer<typeof quotaPoolSummarySchema>;
+
+/** 초기화 시각이 지난 캐시 값은 새 사용량을 받기 전까지 미확인으로 표시합니다. */
+export function getActiveQuota(summary: QuotaPoolSummary, nowMs = Date.now()) {
+  function remaining(pct?: number | null, resetsAt?: string | null) {
+    if (summary.status !== "available" || (resetsAt && Date.parse(resetsAt) <= nowMs)) {
+      return null;
+    }
+    return pct ?? null;
+  }
+  return {
+    session: remaining(summary.sessionRemainingPct, summary.sessionResetsAt),
+    weekly: remaining(summary.weeklyRemainingPct, summary.weeklyResetsAt),
+    fableWeekly: remaining(summary.fableWeeklyRemainingPct, summary.fableWeeklyResetsAt),
+  };
+}
+
+/** 설정 화면과 순위표 도구에서 배정에 쓰이는 한도를 동일하게 보여 줍니다. */
+export function formatQuotaSummary(summary: QuotaPoolSummary, nowMs = Date.now()): string {
+  if (summary.status !== "available") {
+    return summary.status === "error" ? "조회 실패" : "한도 정보 없음";
+  }
+  const active = getActiveQuota(summary, nowMs);
+  const format = (value: number | null) => (value === null ? "미확인" : `${value.toFixed(1)}%`);
+  const parts = [`세션 ${format(active.session)}`, `주간 ${format(active.weekly)}`];
+  if (summary.fableWeeklyRemainingPct != null) {
+    parts.push(`Fable 주간 ${format(active.fableWeekly)}`);
+  }
+  return parts.join(" · ");
+}
+
+export const autoRankStrategySchema = z.enum(["balanced", "quality", "economy"]);
+export type AutoRankStrategy = z.infer<typeof autoRankStrategySchema>;
+
+export const autoRankCategoryResultSchema = z.object({
+  categoryId: z.string(),
+  categoryLabel: z.string(),
+  archetype: z.string(),
+  candidates: z.array(candidateSchema),
+  reason: z.string(),
+  changed: z.boolean(),
+});
+export type AutoRankCategoryResult = z.infer<typeof autoRankCategoryResultSchema>;
+
+export const autoRankProviderSummarySchema = z.object({
+  provider: z.string(),
+  label: z.string(),
+  ready: z.boolean(),
+  eligibleModelCount: z.number().int().min(0),
+  totalModelCount: z.number().int().min(0),
+});
+export type AutoRankProviderSummary = z.infer<typeof autoRankProviderSummarySchema>;
+
+export const autoRankRpc = defineRpc({
+  name: "orchestrator.auto-rank",
+  input: z.object({
+    strategy: autoRankStrategySchema.default("balanced"),
+    categoryId: z.string().optional(),
+    categoryDraft: z
+      .object({
+        id: z.string().optional(),
+        label: z.string().min(1),
+        group: z.string().optional(),
+        description: z.string().optional(),
+        aliases: z.array(z.string()).optional(),
+        requiresLocalGpu: z.boolean().optional(),
+      })
+      .optional(),
+    maxCandidates: z.number().int().min(1).max(6).default(3),
+  }),
+  output: z.object({
+    strategy: autoRankStrategySchema,
+    generatedAt: z.string(),
+    detectedProviders: z.array(autoRankProviderSummarySchema),
+    eligibleModelCount: z.number().int().min(0),
+    distinctPoolCount: z.number().int().min(0),
+    recommendations: z.array(autoRankCategoryResultSchema),
+  }),
+});
 
 export const catalogRpc = defineRpc({
   name: "orchestrator.catalog",

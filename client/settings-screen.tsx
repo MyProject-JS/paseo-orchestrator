@@ -15,13 +15,19 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  autoRankRpc,
   catalogRpc,
   DEFAULT_CATEGORIES,
+  formatQuotaSummary,
   getQuotaPoolLabel,
-  getUnattendedModeId,
+  getShortModelName,
   groupCategories,
   inferQuotaPool,
   orchestratorSettings,
+  resolveUnattendedModeId,
+  type AutoRankCategoryResult,
+  type AutoRankProviderSummary,
+  type AutoRankStrategy,
   type OrchestratorCandidate,
   type OrchestratorCategory,
   type OrchestratorSettingsValues,
@@ -36,6 +42,27 @@ const THRESHOLD_OPTIONS = [
   { label: "30% 미만 시 다음 순위", value: "30" },
 ];
 
+const STRATEGY_OPTIONS: Array<{ label: string; value: AutoRankStrategy }> = [
+  { label: "균형 추천 (작업별 최적화 + 지갑 분산)", value: "balanced" },
+  { label: "최고 성능 우선 (플래그십 중심)", value: "quality" },
+  { label: "속도·한도 절약 우선 (고속 모델 중심)", value: "economy" },
+];
+
+const MAX_CANDIDATES_OPTIONS = [
+  { label: "2순위까지 추천", value: "2" },
+  { label: "3순위까지 추천 (기본)", value: "3" },
+  { label: "4순위까지 추천 (전체 지갑 활용)", value: "4" },
+];
+
+interface AutoRankPreviewState {
+  strategy: AutoRankStrategy;
+  generatedAt: string;
+  detectedProviders: AutoRankProviderSummary[];
+  eligibleModelCount: number;
+  distinctPoolCount: number;
+  recommendations: AutoRankCategoryResult[];
+}
+
 /**
  * Settings → Plugins → Orchestrator 설정 화면.
  * 모든 스타일은 theme.colors와 theme.fontSize 토큰을 사용해 라이트/다크/모바일을 지원합니다.
@@ -43,6 +70,7 @@ const THRESHOLD_OPTIONS = [
 export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(orchestratorSettings);
   const fetchCatalog = useRpc(catalogRpc);
+  const fetchAutoRank = useRpc(autoRankRpc);
   const toast = useToast();
 
   const newCatLabelRef = useRef<SettingsInputHandle>(null);
@@ -50,6 +78,12 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
   const [newCategoryLabel, setNewCategoryLabel] = useState("");
   const [newCategoryDesc, setNewCategoryDesc] = useState("");
   const [newCategoryGpu, setNewCategoryGpu] = useState(false);
+
+  // 모델 자동 추천 상태
+  const [autoRankStrategy, setAutoRankStrategy] = useState<AutoRankStrategy>("balanced");
+  const [autoRankMaxCandidates, setAutoRankMaxCandidates] = useState<number>(3);
+  const [autoRankBusy, setAutoRankBusy] = useState(false);
+  const [autoRankPreview, setAutoRankPreview] = useState<AutoRankPreviewState | null>(null);
 
   // 실수 삭제·초기화 방지를 위한 2단계 인라인 확인 상태
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -177,6 +211,46 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
         color: theme.colors.foregroundMuted,
         fontSize: smFont,
       },
+      autoRankPreviewBox: {
+        marginHorizontal: 12,
+        marginBottom: 12,
+        padding: 12,
+        gap: 8,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: theme.colors.accent,
+      },
+      autoRankHeader: {
+        gap: 4,
+      },
+      autoRankTitle: {
+        color: theme.colors.accent,
+        fontSize: baseFont,
+        fontWeight: "600" as const,
+      },
+      autoRankItem: {
+        paddingTop: 6,
+        borderTopWidth: 1,
+        borderTopColor: theme.colors.border,
+        gap: 2,
+      },
+      autoRankCatLabel: {
+        color: theme.colors.foreground,
+        fontSize: smFont,
+        fontWeight: "600" as const,
+      },
+      chipAccent: {
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: 6,
+        backgroundColor: theme.colors.accent,
+      },
+      chipAccentText: {
+        color: theme.colors.accentForeground,
+        fontSize: smFont,
+        fontWeight: "600" as const,
+      },
     }),
     [theme, layout.compact, baseFont, smFont],
   );
@@ -236,6 +310,117 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
     label: `${m.label} (${m.provider})`,
     value: `${m.provider}/${m.model}`,
   }));
+
+  const readyProviders = (catalog?.providers ?? []).filter(
+    (p) => p.enabled && p.status === "ready",
+  );
+  const readyProviderIds = new Set(readyProviders.map((p) => p.provider));
+  const readyModelKeys = new Set(
+    (catalog?.models ?? [])
+      .filter((m) => readyProviderIds.has(m.provider))
+      .map((m) => `${m.provider}/${m.model}`),
+  );
+  const usedProviderIds = new Set(
+    values.categories.flatMap((c) => c.candidates.map((cand) => cand.provider)),
+  );
+  const unusedReadyProviders = readyProviders.filter((p) => !usedProviderIds.has(p.provider));
+  const unavailableCandidateCount =
+    catalog && readyProviders.length > 0
+      ? values.categories.reduce(
+          (sum, cat) =>
+            sum +
+            cat.candidates.filter(
+              (cand) => !readyModelKeys.has(`${cand.provider}/${cand.model}`),
+            ).length,
+          0,
+        )
+      : 0;
+
+  const formatCandidateLabel = (candidate: OrchestratorCandidate) => {
+    const label =
+      catalog?.models.find(
+        (m) => m.provider === candidate.provider && m.model === candidate.model,
+      )?.label ?? getShortModelName(candidate.model);
+    return candidate.thinkingOptionId ? `${label} (${candidate.thinkingOptionId})` : label;
+  };
+
+  const runAutoRankPreview = async () => {
+    setAutoRankBusy(true);
+    try {
+      const result = await fetchAutoRank({
+        strategy: autoRankStrategy,
+        maxCandidates: autoRankMaxCandidates,
+      });
+      if (result.eligibleModelCount === 0) {
+        toast.error("현재 준비된 프로바이더에서 추천할 수 있는 모델을 찾지 못했습니다.");
+        setAutoRankPreview(null);
+        return;
+      }
+      setAutoRankPreview(result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      toast.error(`자동 추천 계산 실패: ${message}`);
+    } finally {
+      setAutoRankBusy(false);
+    }
+  };
+
+  const applyAutoRankPreview = async () => {
+    if (!autoRankPreview) {
+      return;
+    }
+    const byId = new Map(
+      autoRankPreview.recommendations.map((rec) => [rec.categoryId, rec]),
+    );
+    const nextCategories = values.categories.map((cat) => {
+      const rec = byId.get(cat.id);
+      if (!rec || rec.candidates.length === 0) {
+        return cat;
+      }
+      return {
+        ...cat,
+        candidates: rec.candidates,
+      };
+    });
+    const changedCount = autoRankPreview.recommendations.filter((r) => r.changed).length;
+    const ok = await saveNext(
+      { ...values, categories: nextCategories },
+      changedCount > 0
+        ? `${changedCount}개 카테고리에 자동 추천 순위를 적용했습니다.`
+        : "이미 최신 추천 순위와 동일합니다.",
+    );
+    if (ok) {
+      setAutoRankPreview(null);
+    }
+  };
+
+  const autoRankSingleCategory = async (category: OrchestratorCategory) => {
+    setAutoRankBusy(true);
+    try {
+      const result = await fetchAutoRank({
+        strategy: autoRankStrategy,
+        categoryId: category.id,
+        maxCandidates: autoRankMaxCandidates,
+      });
+      const rec = result.recommendations[0];
+      if (!rec || rec.candidates.length === 0) {
+        toast.error("현재 사용 가능한 모델이 없어 추천 순위를 만들지 못했습니다.");
+        return;
+      }
+      const nextCategories = values.categories.map((cat) =>
+        cat.id === category.id ? { ...cat, candidates: rec.candidates } : cat,
+      );
+      await saveNext(
+        { ...values, categories: nextCategories },
+        `"${category.label}" 자동 추천 적용: ${rec.reason}`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      toast.error(`카테고리 자동 추천 실패: ${message}`);
+    } finally {
+      setAutoRankBusy(false);
+    }
+  };
 
   const getModesForProvider = (providerId: string) => {
     const found = catalog?.providers.find((p) => p.provider === providerId);
@@ -304,10 +489,11 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
     const modelInfo = catalog?.models.find(
       (m) => m.provider === provider && m.model === model,
     );
-    const defaultMode =
-      provider === "claude" || provider === "antigravity"
-        ? getUnattendedModeId(provider)
-        : (providerInfo?.defaultModeId ?? providerInfo?.modes[0]?.id ?? "default");
+    const defaultMode = resolveUnattendedModeId(
+      provider,
+      providerInfo?.modes,
+      providerInfo?.defaultModeId,
+    );
 
     const replacement: OrchestratorCandidate = {
       provider,
@@ -325,19 +511,27 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
   };
 
   const addCandidate = (categoryId: string) => {
-    const firstModel = catalog?.models[0];
-    const newCandidate: OrchestratorCandidate = firstModel
+    const firstReadyModel =
+      catalog?.models.find((m) => readyProviderIds.has(m.provider)) ?? catalog?.models[0];
+    const providerInfo = firstReadyModel
+      ? catalog?.providers.find((p) => p.provider === firstReadyModel.provider)
+      : undefined;
+    const newCandidate: OrchestratorCandidate = firstReadyModel
       ? {
-          provider: firstModel.provider,
-          model: firstModel.model,
-          modeId: getUnattendedModeId(firstModel.provider),
-          thinkingOptionId: firstModel.defaultThinkingOptionId,
-          quotaPool: firstModel.quotaPool,
+          provider: firstReadyModel.provider,
+          model: firstReadyModel.model,
+          modeId: resolveUnattendedModeId(
+            firstReadyModel.provider,
+            providerInfo?.modes,
+            providerInfo?.defaultModeId,
+          ),
+          thinkingOptionId: firstReadyModel.defaultThinkingOptionId,
+          quotaPool: firstReadyModel.quotaPool,
         }
       : {
           provider: "claude",
           model: "claude-sonnet-5-6",
-          modeId: getUnattendedModeId("claude"),
+          modeId: resolveUnattendedModeId("claude"),
           thinkingOptionId: "medium",
           quotaPool: "claude",
         };
@@ -355,6 +549,54 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
       return;
     }
     const slug = `custom-${Date.now().toString(36)}`;
+    let initialCandidates: OrchestratorCandidate[] = [];
+    try {
+      const auto = await fetchAutoRank({
+        strategy: autoRankStrategy,
+        maxCandidates: autoRankMaxCandidates,
+        categoryDraft: {
+          id: slug,
+          label: trimmedLabel,
+          description: trimmedDesc,
+          aliases: [trimmedLabel],
+          requiresLocalGpu: newCategoryGpu,
+        },
+      });
+      initialCandidates = auto.recommendations[0]?.candidates ?? [];
+    } catch {
+      // 자동 추천 실패 시 아래 기본 후보로 안전하게 폴백합니다.
+    }
+    if (initialCandidates.length === 0) {
+      const fallbackModel =
+        catalog?.models.find((m) => readyProviderIds.has(m.provider)) ?? catalog?.models[0];
+      const fallbackProviderInfo = fallbackModel
+        ? catalog?.providers.find((p) => p.provider === fallbackModel.provider)
+        : undefined;
+      initialCandidates = fallbackModel
+        ? [
+            {
+              provider: fallbackModel.provider,
+              model: fallbackModel.model,
+              modeId: resolveUnattendedModeId(
+                fallbackModel.provider,
+                fallbackProviderInfo?.modes,
+                fallbackProviderInfo?.defaultModeId,
+              ),
+              thinkingOptionId: fallbackModel.defaultThinkingOptionId,
+              quotaPool: fallbackModel.quotaPool,
+            },
+          ]
+        : [
+            {
+              provider: "claude",
+              model: "claude-sonnet-5-6",
+              modeId: resolveUnattendedModeId("claude"),
+              thinkingOptionId: "medium",
+              quotaPool: "claude",
+            },
+          ];
+    }
+
     const nextCategory: OrchestratorCategory = {
       id: slug,
       label: trimmedLabel,
@@ -363,19 +605,11 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
       aliases: [trimmedLabel],
       requiresLocalGpu: newCategoryGpu,
       maxConcurrent: newCategoryGpu ? 1 : null,
-      candidates: [
-        {
-          provider: "claude",
-          model: "claude-sonnet-5-6",
-          modeId: getUnattendedModeId("claude"),
-          thinkingOptionId: "medium",
-          quotaPool: "claude",
-        },
-      ],
+      candidates: initialCandidates,
     };
     const ok = await saveNext(
       { ...values, categories: [...values.categories, nextCategory] },
-      `"${trimmedLabel}" 카테고리를 추가했습니다.`,
+      `"${trimmedLabel}" 카테고리를 추가하고 추천 모델 ${initialCandidates.length}개를 배정했습니다.`,
     );
     if (ok) {
       // 저장 성공 시 입력칸과 상태를 함께 깨끗이 비웁니다.
@@ -556,6 +790,14 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
             })}
 
             <SettingsAction
+              label="이 카테고리만 자동 추천"
+              hint="현재 Paseo에서 사용 가능한 모델 목록을 읽어 이 작업에 맞는 1~3순위로 다시 채웁니다."
+              actionLabel={autoRankBusy ? "계산 중..." : "자동 추천"}
+              disabled={settings.saving || autoRankBusy}
+              onPress={() => void autoRankSingleCategory(category)}
+            />
+
+            <SettingsAction
               label="다음 순위 후보"
               actionLabel="후보 추가"
               disabled={settings.saving}
@@ -680,16 +922,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
                       <Text style={styles.poolCaption}>{pool.note}</Text>
                     ) : null}
                   </View>
-                  <Text style={styles.quotaValue}>
-                    세션{" "}
-                    {pool.sessionRemainingPct !== null
-                      ? `${pool.sessionRemainingPct.toFixed(0)}%`
-                      : "-"}{" "}
-                    · 주간{" "}
-                    {pool.weeklyRemainingPct !== null
-                      ? `${pool.weeklyRemainingPct.toFixed(0)}%`
-                      : "-"}
-                  </Text>
+                  <Text style={styles.quotaValue}>{formatQuotaSummary(pool)}</Text>
                 </View>
               ))
             ) : (
@@ -698,6 +931,115 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
               </Text>
             )}
           </View>
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="모델 자동 추천 (현재 프로바이더 기준)">
+        <SettingsCard>
+          <SettingsRow
+            label="감지된 활성 프로바이더"
+            hint={
+              catalogQuery.isLoading
+                ? "프로바이더와 모델 목록을 읽는 중..."
+                : readyProviders.length > 0
+                  ? `${readyProviders.map((p) => p.label).join(" · ")} (모델 ${readyModelKeys.size}개)`
+                  : "준비 완료(ready) 상태의 프로바이더가 없습니다."
+            }
+          />
+          {unavailableCandidateCount > 0 || unusedReadyProviders.length > 0 ? (
+            <View style={styles.warningBanner}>
+              <Text style={styles.warningText}>
+                {unavailableCandidateCount > 0
+                  ? `현재 순위표에 사용 불가한 후보가 ${unavailableCandidateCount}개 있습니다. `
+                  : ""}
+                {unusedReadyProviders.length > 0
+                  ? `아직 순위표에 반영되지 않은 프로바이더(${unusedReadyProviders.map((p) => p.label).join(", ")})가 감지되었습니다. `
+                  : ""}
+                아래에서 '추천 계산'을 눌러 현재 환경에 맞는 순위로 자동 정리할 수 있습니다.
+              </Text>
+            </View>
+          ) : null}
+          <SettingsSelect
+            label="추천 성향"
+            hint="작업 특성과 한도 지갑 분산을 기준으로 모델을 자동 배치합니다."
+            value={autoRankStrategy}
+            options={STRATEGY_OPTIONS}
+            disabled={settings.saving || autoRankBusy}
+            onValueChange={(next) => {
+              setAutoRankStrategy(next);
+              setAutoRankPreview(null);
+            }}
+          />
+          <SettingsSelect
+            label="카테고리별 후보 개수"
+            hint="서로 다른 한도 지갑을 우선 배치해 폴백 안정성을 높입니다."
+            value={String(autoRankMaxCandidates)}
+            options={MAX_CANDIDATES_OPTIONS}
+            disabled={settings.saving || autoRankBusy}
+            onValueChange={(next) => {
+              setAutoRankMaxCandidates(Number(next));
+              setAutoRankPreview(null);
+            }}
+          />
+          <SettingsAction
+            label="현재 설치된 모델로 전체 순위 자동 추천"
+            hint="레거시·비활성 모델을 제외하고, 현재 사용 가능한 모델만으로 1~4순위와 권한 모드·사고 수준을 계산합니다."
+            actionLabel={autoRankBusy ? "계산 중..." : "추천 계산"}
+            disabled={settings.saving || autoRankBusy || readyProviders.length === 0}
+            onPress={() => void runAutoRankPreview()}
+          />
+
+          {autoRankPreview ? (
+            <View style={styles.autoRankPreviewBox}>
+              <View style={styles.autoRankHeader}>
+                <Text style={styles.autoRankTitle}>
+                  자동 추천 미리보기 ({autoRankPreview.recommendations.filter((r) => r.changed).length}/
+                  {autoRankPreview.recommendations.length}개 카테고리 변경)
+                </Text>
+                <Text style={styles.poolCaption}>
+                  감지:{" "}
+                  {autoRankPreview.detectedProviders
+                    .filter((p) => p.ready && p.eligibleModelCount > 0)
+                    .map((p) => `${p.label}(${p.eligibleModelCount})`)
+                    .join(" · ")}{" "}
+                  · {autoRankPreview.distinctPoolCount}개 한도 지갑 분산
+                </Text>
+              </View>
+
+              {autoRankPreview.recommendations.map((rec) => (
+                <View key={rec.categoryId} style={styles.autoRankItem}>
+                  <Text style={styles.autoRankCatLabel}>
+                    {rec.categoryLabel}
+                    {rec.changed ? " · 변경" : " · 동일"}
+                  </Text>
+                  <Text style={styles.poolCaption}>
+                    {rec.candidates
+                      .map((c, idx) => `${idx + 1}. ${formatCandidateLabel(c)}`)
+                      .join(" → ") || "추천 후보 없음"}
+                  </Text>
+                </View>
+              ))}
+
+              <View style={styles.actionRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={settings.saving}
+                  style={styles.chipAccent}
+                  onPress={() => void applyAutoRankPreview()}
+                >
+                  <Text style={styles.chipAccentText}>추천 순위 전체 적용</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={settings.saving}
+                  style={styles.chipButton}
+                  onPress={() => setAutoRankPreview(null)}
+                >
+                  <Text style={styles.chipText}>취소</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 

@@ -1,4 +1,5 @@
 import {
+  getActiveQuota,
   inferQuotaPool,
   type OrchestratorCandidate,
   type OrchestratorCategory,
@@ -130,21 +131,6 @@ export function matchCategory(
   }
 
   return { kind: "none" };
-}
-
-/**
- * resetsAt 시각이 현재 시점을 이미 지났는지 확인합니다.
- * 지난 창은 이미 초기화됐을 가능성이 있으므로 "알 수 없음"으로 취급합니다.
- */
-function isWindowStillActive(resetsAt: string | null, nowMs: number): boolean {
-  if (!resetsAt) {
-    return true;
-  }
-  const parsed = Date.parse(resetsAt);
-  if (Number.isNaN(parsed)) {
-    return true;
-  }
-  return parsed > nowMs;
 }
 
 /**
@@ -327,8 +313,18 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
     }
 
     // 프로바이더 가용성 검사: Paseo SDK의 실제 준비 완료 상태값은 "ready"입니다.
+    // 스냅샷 조회에 성공했는데 목록에 없는 공급자도 사용 불가로 제외합니다.
     const providerInfo = input.providerMap[candidate.provider];
-    if (providerInfo) {
+    if (!providerInfo) {
+      if (!input.providerSnapshotFailed) {
+        skipped.push({
+          rank,
+          providerModel,
+          reason: "프로바이더가 현재 목록에 없음",
+        });
+        continue;
+      }
+    } else {
       if (!providerInfo.enabled) {
         skipped.push({ rank, providerModel, reason: "프로바이더 비활성화됨" });
         continue;
@@ -354,53 +350,46 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
     // 캐시된 쿼터 한도 검사(usage 리포트 상태값은 "available"이 맞습니다)
     const quota = quotaByPool.get(pool);
     if (quota && quota.status === "available") {
-      const sessionActive = isWindowStillActive(quota.sessionResetsAt, nowMs);
-      const weeklyActive = isWindowStillActive(quota.weeklyResetsAt, nowMs);
-      const sessionPct = sessionActive ? quota.sessionRemainingPct : null;
-      const weeklyPct = weeklyActive ? quota.weeklyRemainingPct : null;
+      const active = getActiveQuota(quota, nowMs);
+      const isClaudeFable =
+        candidate.provider === "claude" &&
+        candidate.model.toLowerCase().includes("fable");
 
-      if ((sessionPct !== null && sessionPct <= 0) || (weeklyPct !== null && weeklyPct <= 0)) {
-        const exhaustedLabel =
-          sessionPct !== null && sessionPct <= 0 ? "세션 한도 소진" : "주간 한도 소진";
-        skipped.push({ rank, providerModel, reason: `${exhaustedLabel}(${pool})` });
+      // 1) 완전 소진(0% 이하)은 예비 후보(thresholdFallback)에서도 제외합니다.
+      if (active.session !== null && active.session <= 0) {
+        skipped.push({ rank, providerModel, reason: `세션 한도 소진(${pool})` });
+        continue;
+      }
+      if (active.weekly !== null && active.weekly <= 0) {
+        skipped.push({ rank, providerModel, reason: `주간 한도 소진(${pool})` });
+        continue;
+      }
+      if (isClaudeFable && active.fableWeekly !== null && active.fableWeekly <= 0) {
+        skipped.push({ rank, providerModel, reason: "Fable 주간 한도 소진(claude)" });
         continue;
       }
 
+      // 2) 잔여량이 남아 있지만 임계치 미만이면 다음 후보를 먼저 보고, 없으면 예비로 사용합니다.
       const lowSession =
-        sessionPct !== null && sessionPct < input.settings.minSessionRemainingPct;
+        active.session !== null && active.session < input.settings.minSessionRemainingPct;
       const lowWeekly =
-        weeklyPct !== null && weeklyPct < input.settings.minWeeklyRemainingPct;
-      if (lowSession || lowWeekly) {
+        active.weekly !== null && active.weekly < input.settings.minWeeklyRemainingPct;
+      const lowFableWeekly =
+        isClaudeFable &&
+        active.fableWeekly !== null &&
+        active.fableWeekly < input.settings.minWeeklyRemainingPct;
+
+      if (lowSession || lowWeekly || lowFableWeekly) {
         const reasonText = lowSession
-          ? `세션 잔여 ${sessionPct?.toFixed(1)}% < 임계치 ${input.settings.minSessionRemainingPct}%`
-          : `주간 잔여 ${weeklyPct?.toFixed(1)}% < 임계치 ${input.settings.minWeeklyRemainingPct}%`;
+          ? `세션 잔여 ${active.session?.toFixed(1)}% < 임계치 ${input.settings.minSessionRemainingPct}%`
+          : lowWeekly
+            ? `주간 잔여 ${active.weekly?.toFixed(1)}% < 임계치 ${input.settings.minWeeklyRemainingPct}%`
+            : `Fable 주간 잔여 ${active.fableWeekly?.toFixed(1)}% < 임계치 ${input.settings.minWeeklyRemainingPct}%`;
         skipped.push({ rank, providerModel, reason: reasonText });
         if (!thresholdFallback) {
           thresholdFallback = { rank, candidate, pool, reason: reasonText };
         }
         continue;
-      }
-
-      // Claude Fable 모델은 전용 주간 한도 창(weekly_model_fable)도 추가로 확인합니다.
-      if (
-        candidate.provider === "claude" &&
-        candidate.model.toLowerCase().includes("fable") &&
-        quota.fableWeeklyRemainingPct !== undefined &&
-        quota.fableWeeklyRemainingPct !== null &&
-        isWindowStillActive(quota.fableWeeklyResetsAt ?? null, nowMs)
-      ) {
-        if (quota.fableWeeklyRemainingPct <= 0) {
-          skipped.push({ rank, providerModel, reason: "Fable 주간 한도 소진(claude)" });
-          continue;
-        }
-        if (quota.fableWeeklyRemainingPct < input.settings.minWeeklyRemainingPct) {
-          const reasonText = `Fable 주간 잔여 ${quota.fableWeeklyRemainingPct.toFixed(1)}% < 임계치 ${input.settings.minWeeklyRemainingPct}%`;
-          skipped.push({ rank, providerModel, reason: reasonText });
-          if (!thresholdFallback) {
-            thresholdFallback = { rank, candidate, pool, reason: reasonText };
-          }
-          continue;
-        }
       }
     }
 
@@ -438,6 +427,7 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
     if (input.providerSnapshotFailed) {
       warnings.push("프로바이더 상태 스냅샷 조회 실패 — 가용성 미확인 상태로 후보를 선택했습니다.");
     }
+    const otherSkipped = skipped.filter((entry) => entry.rank !== thresholdFallback.rank);
     return buildSuccessResult({
       routeId: input.routeId,
       category,
@@ -446,7 +436,7 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
       pool: thresholdFallback.pool,
       workspaceId: input.workspaceId,
       inputFiles: input.inputFiles,
-      skipped,
+      skipped: otherSkipped,
       fallbackReason: `모든 후보가 임계치 미만이어서 잔여량이 남아 있는 ${thresholdFallback.rank}순위 백업 선택 (${thresholdFallback.reason})`,
       warnings,
     });

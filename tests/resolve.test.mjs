@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import Module from "node:module";
-import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -10,8 +9,9 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-// 임시 폴더로 shared/orchestrator.ts와 server/resolve.ts를 컴파일해 실제 소스를 그대로 테스트합니다.
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-orch-test-"));
+// 실제 SDK를 로드하도록 테스트 빌드를 프로젝트 node_modules 아래에 둡니다.
+const tmpDir = fs.mkdtempSync(path.join(rootDir, "node_modules", ".paseo-orch-test-"));
+process.once("exit", () => fs.rmSync(tmpDir, { recursive: true, force: true }));
 const outDir = path.join(tmpDir, "out");
 const tsconfigPath = path.join(tmpDir, "tsconfig.json");
 fs.writeFileSync(
@@ -19,52 +19,42 @@ fs.writeFileSync(
   JSON.stringify({
     compilerOptions: {
       target: "ES2022",
-      module: "CommonJS",
-      moduleResolution: "node10",
+      module: "NodeNext",
       strict: true,
+      types: ["node"],
       skipLibCheck: true,
       esModuleInterop: true,
       outDir,
-      baseUrl: rootDir,
-      paths: {
-        "@getpaseo/plugin": ["node_modules/@getpaseo/plugin/dist/index.d.ts"],
-      },
     },
-    files: [
-      path.join(rootDir, "shared", "orchestrator.ts"),
-      path.join(rootDir, "server", "resolve.ts"),
-    ],
+    files: [path.join(rootDir, "index.server.ts")],
   }),
   "utf8",
 );
 
-// CommonJS 실행 시 zod를 플러그인 node_modules에서 찾도록 NODE_PATH 등록 및 SDK 스텁
-process.env.NODE_PATH = path.join(rootDir, "node_modules");
-Module._initPaths();
-
 const tscJs = path.join(rootDir, "node_modules", "typescript", "bin", "tsc");
 execFileSync(process.execPath, [tscJs, "-p", tsconfigPath], { stdio: "inherit" });
 
-const origLoad = Module._load;
-Module._load = function (req, parent, isMain) {
-  if (req === "@getpaseo/plugin") {
-    return { defineRpc: (x) => x, defineSettings: (x) => x };
-  }
-  return origLoad.apply(this, arguments);
-};
-
 const requireCjs = Module.createRequire(import.meta.url);
+const contribute = requireCjs(path.join(outDir, "index.server.js")).default;
 const {
   DEFAULT_CATEGORIES,
+  formatQuotaSummary,
+  getActiveQuota,
   getShortModelName,
   getUnattendedModeId,
   groupCategories,
   inferQuotaPool,
   isOrchestratorActiveForWorkspace,
   migrateOrchestratorSettings,
+  resolveUnattendedModeId,
 } = requireCjs(
   path.join(outDir, "shared", "orchestrator.js"),
 );
+const {
+  inferCategoryArchetype,
+  isBlockedWorkerModel,
+  recommendCategoryRankings,
+} = requireCjs(path.join(outDir, "shared", "auto-rank.js"));
 const { matchCategory, resolveCandidateForCategory } = requireCjs(
   path.join(outDir, "server", "resolve.js"),
 );
@@ -701,6 +691,489 @@ test("19. v2→v3 마이그레이션은 사용자 수정을 보존하면서 Fabl
   }
 });
 
-test.after(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+test("조회에 성공한 목록에서 빠진 공급자는 배정하지 않는다", () => {
+  const result = route("search", { providerMap: { claude: readyProviders().claude } });
+  assert.equal(result.rank, 2);
+  assert.match(result.skipped[0].reason, /프로바이더/);
+  assert.equal(route("search", { providerMap: {} }).code, "all_candidates_unavailable");
+});
+
+test("일반 잔여량이 낮더라도 전용 한도 0%인 Fable은 예비 후보에서도 제외한다", () => {
+  const category = DEFAULT_CATEGORIES.find((c) => c.id === "planning");
+  const fable = { ...category.candidates[0], model: "claude-fable-5-2" };
+  const settings = { ...baseSettings(), categories: [{ ...category, candidates: [fable] }] };
+  const quota = {
+    pool: "claude", status: "available", sessionRemainingPct: 3,
+    weeklyRemainingPct: 80, fableWeeklyRemainingPct: 0,
+  };
+  const exhausted = route("planning", { settings, quotaSummaries: [quota] });
+  assert.equal(exhausted.code, "all_candidates_unavailable");
+  assert.match(exhausted.skipped[0].reason, /Fable 주간 한도 소진/);
+
+  const reset = route("planning", {
+    settings,
+    nowMs: Date.parse("2026-12-30T00:00:00Z"),
+    quotaSummaries: [{ ...quota, fableWeeklyResetsAt: "2026-12-30T00:00:00Z" }],
+  });
+  assert.equal(reset.rank, 1);
+  assert.deepEqual(reset.skipped, []);
+});
+
+test("잔여량이 낮은 예비 후보를 선택하면 건너뛴 목록에는 다른 후보만 남는다", () => {
+  const result = route("search", {
+    quotaSummaries: [{ pool: "gemini", status: "available", sessionRemainingPct: 5, weeklyRemainingPct: 50 }],
+    failedQuotaPools: ["claude", "antigravity-3p"],
+  });
+  assert.equal(result.rank, 1);
+  assert.deepEqual(result.skipped.map((entry) => entry.rank), [2, 3]);
+  assert.match(result.fallbackReason, /5\.0%/);
+});
+
+const FULL_HOST_PROVIDERS = [
+  {
+    provider: "claude",
+    label: "Claude",
+    status: "ready",
+    enabled: true,
+    defaultModeId: "auto",
+    modes: [
+      { id: "default", label: "Always Ask" },
+      { id: "auto", label: "Auto mode" },
+      { id: "bypassPermissions", label: "Bypass", isUnattended: true },
+    ],
+    models: [
+      {
+        id: "claude-opus-5-6",
+        label: "Opus 5.6",
+        description: "Opus 5.6 · Latest release",
+        isDefault: true,
+        contextWindowMaxTokens: 1000000,
+        defaultThinkingOptionId: "medium",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }, { id: "max" }],
+      },
+      {
+        id: "claude-opus-5-5",
+        label: "Opus 5.5",
+        description: "Opus 5.5 · Previous release",
+        legacy: true,
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }],
+      },
+      {
+        id: "claude-fable-5-2",
+        label: "Fable 5.2",
+        description: "Fable 5.2 · Most powerful model",
+        contextWindowMaxTokens: 1000000,
+        defaultThinkingOptionId: "medium",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }, { id: "max" }],
+      },
+      {
+        id: "claude-sonnet-5-6",
+        label: "Sonnet 5.6",
+        description: "Sonnet 5.6 · Best for everyday tasks",
+        contextWindowMaxTokens: 1000000,
+        defaultThinkingOptionId: "medium",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }, { id: "max" }],
+      },
+      {
+        id: "claude-haiku-5-5",
+        label: "Haiku 5.5",
+        description: "Haiku 5.5 · Fastest for quick answers",
+        contextWindowMaxTokens: 1000000,
+        defaultThinkingOptionId: "medium",
+        thinkingOptions: [{ id: "off" }, { id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }, { id: "max" }],
+      },
+    ],
+  },
+  {
+    provider: "codex",
+    label: "Codex",
+    status: "ready",
+    enabled: true,
+    defaultModeId: "auto-review",
+    modes: [
+      { id: "auto", label: "Default Permissions" },
+      { id: "auto-review", label: "Auto-review" },
+      { id: "full-access", label: "Full Access", isUnattended: true },
+    ],
+    models: [
+      {
+        id: "gpt-6.3-astra",
+        label: "GPT-6.3-Astra",
+        description: "Our most capable and intuitive model.",
+        isDefault: true,
+        defaultThinkingOptionId: "low",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }, { id: "max" }, { id: "ultra" }, { id: "persistent" }],
+      },
+      {
+        id: "gpt-6.2-astra",
+        label: "GPT-6.2-Astra",
+        description: "Previous generation model for complex coding and professional work.",
+        defaultThinkingOptionId: "low",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+      },
+      {
+        id: "gpt-6.2-sol",
+        label: "GPT-6.2-Sol",
+        description: "Fast, go-to model for coding and everyday work.",
+        defaultThinkingOptionId: "low",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+      },
+      {
+        id: "gpt-6.1-terra",
+        label: "GPT-6.1 Terra",
+        description: "Efficient model that excels at visual understanding and computer use.",
+        defaultThinkingOptionId: "low",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+      },
+      {
+        id: "gpt-6-luna",
+        label: "GPT-6-Luna",
+        description: "Fast and affordable model for easier tasks.",
+        defaultThinkingOptionId: "medium",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+      },
+      {
+        id: "gpt-5.6-luna",
+        label: "GPT-5.6-Luna",
+        description: "Legacy fast model for simpler tasks.",
+        defaultThinkingOptionId: "medium",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }],
+      },
+    ],
+  },
+  {
+    provider: "antigravity",
+    label: "Antigravity",
+    status: "ready",
+    enabled: true,
+    defaultModeId: "full-access",
+    modes: [
+      { id: "default", label: "Default" },
+      { id: "auto", label: "Auto", isUnattended: false },
+      { id: "full-access", label: "Full access", isUnattended: true },
+    ],
+    models: [
+      {
+        id: "gemini-4-neon",
+        label: "Gemini Neon",
+        isDefault: true,
+        defaultThinkingOptionId: "high",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+      },
+      {
+        id: "gemini-4-carbon",
+        label: "Gemini Carbon",
+        defaultThinkingOptionId: "high",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }],
+      },
+      {
+        id: "gemini-helium",
+        label: "Gemini Helium",
+        defaultThinkingOptionId: "high",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+      },
+      {
+        id: "gemini-4-hydrogen",
+        label: "Gemini Hydrogen",
+        defaultThinkingOptionId: "high",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+      },
+      {
+        id: "gemini-pro-orchestrator-neon",
+        label: "Orchestrator (Neon)",
+        thinkingOptions: [],
+      },
+      {
+        id: "claude-opus-5-5",
+        label: "Claude Opus 5.5",
+        defaultThinkingOptionId: "medium",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }],
+      },
+      {
+        id: "claude-sonnet-5-5",
+        label: "Claude Sonnet 5.5",
+        defaultThinkingOptionId: "medium",
+        thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }],
+      },
+    ],
+  },
+  {
+    provider: "copilot",
+    label: "Copilot",
+    status: "unavailable",
+    enabled: true,
+    modes: [],
+    models: [],
+  },
+];
+
+test("20. Codex 무인 모드·짧은 이름·쿼터 포맷 도우미가 일관되게 동작한다", () => {
+  assert.equal(getUnattendedModeId("codex"), "full-access");
+  assert.equal(
+    resolveUnattendedModeId("codex", [
+      { id: "auto" },
+      { id: "full-access", isUnattended: true },
+    ]),
+    "full-access",
+  );
+  assert.equal(
+    resolveUnattendedModeId("custom", [
+      { id: "safe" },
+      { id: "yolo", isUnattended: true },
+    ]),
+    "yolo",
+  );
+  assert.equal(getShortModelName("gpt-6.3-astra"), "GPT 6.3 Astra");
+  assert.equal(getShortModelName("gpt-6.1-terra"), "GPT 6.1 Terra");
+
+  const nowMs = Date.parse("2026-12-30T12:00:00Z");
+  const summary = {
+    pool: "claude",
+    label: "Claude 지갑",
+    status: "available",
+    sessionRemainingPct: 40,
+    sessionResetsAt: "2026-12-30T11:00:00Z", // 이미 만료됨
+    weeklyRemainingPct: 68,
+    weeklyResetsAt: "2027-01-03T15:00:00Z",
+    fableWeeklyRemainingPct: 86,
+    fableWeeklyResetsAt: "2027-01-03T15:00:00Z",
+    fetchedAt: "2026-12-30T10:00:00Z",
+  };
+  assert.deepEqual(getActiveQuota(summary, nowMs), {
+    session: null,
+    weekly: 68,
+    fableWeekly: 86,
+  });
+  assert.equal(
+    formatQuotaSummary(summary, nowMs),
+    "세션 미확인 · 주간 68.0% · Fable 주간 86.0%",
+  );
+});
+
+test("21. 자동 모델 추천은 현재 준비된 프로바이더(Claude·Codex·Antigravity)만 읽어 지갑 분산 순위를 만든다", () => {
+  const result = recommendCategoryRankings({
+    providers: FULL_HOST_PROVIDERS,
+    categories: DEFAULT_CATEGORIES,
+    strategy: "balanced",
+    maxCandidates: 3,
+  });
+
+  assert.equal(result.distinctPoolCount, 4);
+  assert.equal(result.recommendations.length, DEFAULT_CATEGORIES.length);
+
+  // 모든 추천 후보에서 레거시·오케스트레이터 메타·차단 모델이 배제되고 지갑이 분산된다
+  for (const rec of result.recommendations) {
+    assert.equal(rec.candidates.length, 3, `${rec.categoryId}: 3개 후보 누락`);
+    const pools = rec.candidates.map((c) => inferQuotaPool(c.provider, c.model, c.quotaPool));
+    assert.equal(new Set(pools).size, 3, `${rec.categoryId}: 지갑 중복 ${pools}`);
+    for (const c of rec.candidates) {
+      assert.equal(isBlockedWorkerModel(c.provider, c.model), false);
+      assert.notEqual(c.model, "claude-opus-5-5");
+      assert.notEqual(c.model, "gpt-6.2-astra");
+      assert.notEqual(c.model, "gpt-5.6-luna");
+      assert.notEqual(c.model, "gemini-pro-orchestrator-neon");
+      assert.notEqual(c.thinkingOptionId, "ultra");
+      assert.notEqual(c.thinkingOptionId, "persistent");
+      const expectedMode = c.provider === "claude" ? "bypassPermissions" : "full-access";
+      assert.equal(c.modeId, expectedMode, `${rec.categoryId}: ${c.provider} modeId 불일치`);
+    }
+  }
+
+  const byId = new Map(result.recommendations.map((r) => [r.categoryId, r]));
+
+  // 사소한 작업은 3개 지갑의 고속 모델로 배정
+  assert.deepEqual(
+    byId.get("git").candidates.map((c) => `${c.provider}/${c.model}`),
+    ["claude/claude-haiku-5-5", "antigravity/gemini-helium", "codex/gpt-6-luna"],
+  );
+  // 코딩은 Opus 5.6 → GPT-6.3-Astra → Gemini Neon
+  assert.deepEqual(
+    byId.get("coding").candidates.map((c) => `${c.provider}/${c.model}`),
+    ["claude/claude-opus-5-6", "codex/gpt-6.3-astra", "antigravity/gemini-4-neon"],
+  );
+  // 코드 검수는 구현 1순위(Anthropic)와 다른 회사 모델이 1순위
+  assert.notEqual(byId.get("code-review").candidates[0].provider, "claude");
+  // 웹 검색·심층 조사는 Gemini Neon 1순위
+  assert.equal(byId.get("search").candidates[0].model, "gemini-4-neon");
+  assert.equal(byId.get("research").candidates[0].model, "gemini-4-neon");
+  assert.equal(byId.get("research").candidates[0].thinkingOptionId, "xhigh");
+  // OCR·캡처 읽기는 시각·컴퓨터 사용 특화 모델(Terra / Sonnet / Helium)이 상위권
+  assert.equal(byId.get("image-read").candidates[0].model, "gpt-6.1-terra");
+  // 이미지 검수는 Opus 5.6 → Gemini Carbon → GPT-6.1 Terra 멀티모달 조합
+  assert.deepEqual(
+    byId.get("image-vision").candidates.map((c) => `${c.provider}/${c.model}`),
+    ["claude/claude-opus-5-6", "antigravity/gemini-4-carbon", "codex/gpt-6.1-terra"],
+  );
+});
+
+test("22. 자동 모델 추천은 성향(quality/economy)·단일 프로바이더·신규 커스텀 카테고리·알 수 없는 미래 모델에도 적응한다", () => {
+  const economy = recommendCategoryRankings({
+    providers: FULL_HOST_PROVIDERS,
+    categories: DEFAULT_CATEGORIES.filter((c) => c.id === "coding"),
+    strategy: "economy",
+    maxCandidates: 4,
+  });
+  // maxCandidates=4이면 4개 지갑 모두 활용
+  assert.equal(economy.recommendations[0].candidates.length, 4);
+  // economy에서는 coding에도 고속/일상 모델(Sonnet/Sol/Helium 등)이 플래그십보다 우선하거나 사고 수준이 낮아진다
+  assert.notEqual(economy.recommendations[0].candidates[0].thinkingOptionId, "xhigh");
+
+  // 단일 프로바이더(Codex만 활성) 환경에서도 오류 없이 다중 후보를 추천한다
+  const codexOnly = recommendCategoryRankings({
+    providers: [FULL_HOST_PROVIDERS[1]],
+    categories: DEFAULT_CATEGORIES.filter((c) => c.id === "coding" || c.id === "git"),
+    maxCandidates: 3,
+  });
+  assert.equal(codexOnly.distinctPoolCount, 1);
+  assert.equal(codexOnly.recommendations[0].candidates.length, 3);
+  assert.equal(codexOnly.recommendations[0].candidates[0].model, "gpt-6-luna");
+  assert.equal(codexOnly.recommendations[1].candidates[0].model, "gpt-6.3-astra");
+
+  // 처음 보는 외부 프로바이더/미래 모델 + 커스텀 카테고리도 휴리스틱으로 분류·추천한다
+  const unknownProvider = [
+    {
+      provider: "opencode",
+      label: "OpenCode",
+      status: "ready",
+      enabled: true,
+      modes: [{ id: "autonomous", label: "Autonomous", isUnattended: true }],
+      models: [
+        {
+          id: "deepseek-r1-pro",
+          label: "DeepSeek R1 Pro",
+          description: "Most capable frontier reasoning model for complex coding",
+          thinkingOptions: [{ id: "low" }, { id: "high" }],
+        },
+        {
+          id: "qwen-3-mini-fast",
+          label: "Qwen 3 Mini",
+          description: "Fast and affordable small model for quick tasks",
+          thinkingOptions: [{ id: "low" }, { id: "medium" }],
+        },
+      ],
+    },
+  ];
+  const customCats = [
+    { id: "custom-sql", label: "SQL 쿼리 분석", description: "복잡한 SQL 버그 원인 분석과 설계" },
+    { id: "custom-rename", label: "파일 일괄 이름 변경", description: "폴더 정리와 압축" },
+  ];
+  assert.equal(inferCategoryArchetype(customCats[0]).id, "spreadsheet");
+  assert.equal(inferCategoryArchetype(customCats[1]).id, "chore-fast");
+  const customResult = recommendCategoryRankings({
+    providers: unknownProvider,
+    categories: customCats,
+    maxCandidates: 2,
+  });
+  assert.equal(customResult.recommendations[0].candidates[0].model, "deepseek-r1-pro");
+  assert.equal(customResult.recommendations[0].candidates[0].modeId, "autonomous");
+  assert.equal(customResult.recommendations[1].candidates[0].model, "qwen-3-mini-fast");
+});
+
+test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 집계가 정상 동작한다", async () => {
+  const rpcHandlers = new Map();
+  const hooks = new Map();
+  const mockSettings = baseSettings();
+
+  const cleanup = contribute({
+    registerSettings() {
+      return {
+        async read() {
+          return { status: "ready", revision: "rev-1", values: mockSettings };
+        },
+        subscribe() {
+          return () => {};
+        },
+      };
+    },
+    handle(contract, handler) {
+      rpcHandlers.set(contract.name, handler);
+    },
+    addHook(name, handler) {
+      hooks.set(name, handler);
+      return () => {};
+    },
+  });
+
+  const mockPaseo = {
+    providers: {
+      async snapshot() {
+        return { entries: FULL_HOST_PROVIDERS };
+      },
+      async waitForReady() {
+        return { entries: FULL_HOST_PROVIDERS };
+      },
+      async listUsage() {
+        return { fetchedAt: "2026-12-30T03:00:00Z", providers: [] };
+      },
+    },
+    agents: {
+      async list(opts) {
+        if (!opts?.page?.cursor) {
+          return {
+            entries: [{ agent: { id: "ag_page1", labels: { "orchestra.category": "coding" } } }],
+            pageInfo: { hasMore: true, nextCursor: "cur_2", prevCursor: null },
+          };
+        }
+        return {
+          entries: [{ agent: { id: "ag_page2_gpu", labels: { "orchestra.gpu": "true" } } }],
+          pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+        };
+      },
+    },
+  };
+
+  try {
+    // 1) autoRank RPC 동작 확인
+    const autoRankHandler = rpcHandlers.get("orchestrator.auto-rank");
+    assert.ok(autoRankHandler, "orchestrator.auto-rank RPC가 등록되어야 합니다");
+    const autoOut = await autoRankHandler(
+      { strategy: "balanced", maxCandidates: 3 },
+      { paseo: mockPaseo },
+    );
+    assert.equal(autoOut.recommendations.length, DEFAULT_CATEGORIES.length);
+    assert.equal(autoOut.distinctPoolCount, 4);
+
+    // 2) agent.open.before에서 3개 도구(배정·순위표·자동추천) 주입 확인
+    const openHook = hooks.get("agent.open.before");
+    const opened = await openHook(
+      {
+        request: {
+          purpose: "session",
+          reason: "open",
+          agentId: "ag_main",
+          workspaceId: "wks_test",
+          background: false,
+          labels: {},
+          capabilities: { tools: true, appendSystemPrompt: true },
+          tools: [],
+          appendSystemPrompt: [],
+        },
+      },
+      { paseo: mockPaseo },
+    );
+    const toolNames = opened.tools.map((t) => t.name);
+    assert.ok(toolNames.includes("resolve_orchestrator_route"));
+    assert.ok(toolNames.includes("get_orchestrator_rankings"));
+    assert.ok(toolNames.includes("recommend_orchestrator_rankings"));
+
+    // 3) 페이지 2에 있는 GPU 워커를 놓치지 않고 gpu_busy로 차단하는지 확인
+    const resolveTool = opened.tools.find((t) => t.name === "resolve_orchestrator_route");
+    const gpuAttempt = await resolveTool.execute(
+      { category: "image-edit", taskSummary: "배경 제거" },
+      { agent: { id: "ag_main", workspaceId: "wks_test" }, paseo: mockPaseo },
+    );
+    assert.equal(gpuAttempt.isError, true);
+    assert.equal(gpuAttempt.structuredContent.code, "gpu_busy");
+
+    // 4) recommend_orchestrator_rankings 에이전트 도구 동작 확인
+    const recTool = opened.tools.find((t) => t.name === "recommend_orchestrator_rankings");
+    const recOut = await recTool.execute(
+      { strategy: "balanced", category: "coding", maxCandidates: 3 },
+      { agent: { id: "ag_main", workspaceId: "wks_test" }, paseo: mockPaseo },
+    );
+    assert.equal(recOut.isError, undefined);
+    assert.match(recOut.text, /gpt-6\.3-astra/);
+  } finally {
+    cleanup();
+  }
 });

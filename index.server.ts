@@ -7,17 +7,21 @@ import {
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  autoRankRpc,
+  autoRankStrategySchema,
+  catalogRpc,
   DEFAULT_CATEGORIES,
+  formatQuotaSummary,
   getQuotaPoolLabel,
   inferQuotaPool,
   isOrchestratorActiveForWorkspace,
   orchestratorSettings,
-  catalogRpc,
   type OrchestraTimelineData,
   type OrchestratorSettingsValues,
   type QuotaPoolSummary,
   type ResolvedQuotaPool,
 } from "./shared/orchestrator";
+import { recommendCategoryRankings } from "./shared/auto-rank";
 import {
   matchCategory,
   resolveCandidateForCategory,
@@ -131,7 +135,12 @@ function buildQuotaPoolSummaries(
       fableWeeklyRemainingPct: fableWeeklyWin ? extractRemainingPct(fableWeeklyWin) : null,
       fableWeeklyResetsAt: fableWeeklyWin?.resetsAt ?? null,
       fetchedAt,
-      note: pool === "claude" ? "자동 캐시(5분 주기)" : undefined,
+      note:
+        pool === "claude"
+          ? "자동 캐시(5분 주기)"
+          : pool === "codex"
+            ? "자동 캐시"
+            : undefined,
     });
   }
 
@@ -304,6 +313,7 @@ export default function contribute(server: PluginServerContext) {
       modes: (entry.modes ?? []).map((mode) => ({
         id: mode.id,
         label: mode.label,
+        isUnattended: mode.isUnattended,
       })),
       defaultModeId: entry.defaultModeId ?? undefined,
     }));
@@ -313,6 +323,11 @@ export default function contribute(server: PluginServerContext) {
         provider: entry.provider,
         model: model.id,
         label: model.label,
+        description: model.description,
+        legacy: model.legacy,
+        isDefault: model.isDefault,
+        isSelectable: model.isSelectable,
+        contextWindowMaxTokens: model.contextWindowMaxTokens,
         quotaPool: inferQuotaPool(entry.provider, model.id, "auto"),
         thinkingOptions: (model.thinkingOptions ?? []).map((opt) => ({
           id: opt.id,
@@ -323,6 +338,67 @@ export default function contribute(server: PluginServerContext) {
     );
 
     return { providers, models, quotaPools: quotaSummaries, fetchedAt };
+  });
+
+  // 현재 Paseo 프로바이더·모델 목록을 읽어 작업 카테고리별 최적 모델 순위를 자동 계산하는 RPC
+  server.handle(autoRankRpc, async (input, { paseo }) => {
+    const [{ entries }, currentSettings] = await Promise.all([
+      readProvidersAndUsage(paseo),
+      settings.read(),
+    ]);
+
+    const baseCategories =
+      currentSettings.status === "ready"
+        ? currentSettings.values.categories
+        : DEFAULT_CATEGORIES;
+
+    const targetCategories = input.categoryDraft
+      ? [
+          {
+            id: input.categoryDraft.id ?? "draft",
+            label: input.categoryDraft.label,
+            group: input.categoryDraft.group ?? "",
+            description: input.categoryDraft.description ?? "",
+            aliases: input.categoryDraft.aliases ?? [input.categoryDraft.label],
+            requiresLocalGpu: input.categoryDraft.requiresLocalGpu ?? false,
+            candidates: [],
+          },
+        ]
+      : input.categoryId
+        ? baseCategories.filter((cat) => cat.id === input.categoryId)
+        : baseCategories;
+
+    return recommendCategoryRankings({
+      providers: entries.map((entry) => ({
+        provider: entry.provider,
+        label: entry.label ?? entry.provider,
+        status: entry.status,
+        enabled: entry.enabled !== false,
+        modes: (entry.modes ?? []).map((m) => ({
+          id: m.id,
+          label: m.label,
+          isUnattended: m.isUnattended,
+        })),
+        defaultModeId: entry.defaultModeId ?? undefined,
+        models: (entry.models ?? []).map((m) => ({
+          id: m.id,
+          label: m.label,
+          description: m.description,
+          legacy: m.legacy,
+          isDefault: m.isDefault,
+          isSelectable: m.isSelectable,
+          contextWindowMaxTokens: m.contextWindowMaxTokens,
+          thinkingOptions: (m.thinkingOptions ?? []).map((t) => ({
+            id: t.id,
+            label: t.label,
+          })),
+          defaultThinkingOptionId: m.defaultThinkingOptionId ?? undefined,
+        })),
+      })),
+      categories: targetCategories,
+      strategy: input.strategy,
+      maxCandidates: input.maxCandidates,
+    });
   });
 
   // 메인 AI가 작업 위임 전 호출하는 라우팅 결정 도구
@@ -423,21 +499,35 @@ export default function contribute(server: PluginServerContext) {
       let agentListFailed = false;
 
       try {
-        const listRes = await paseo.agents.list({
-          filter: {
-            statuses: ["running", "initializing"],
-          },
-          includeBackground: true,
-        });
-        for (const entry of listRes.entries) {
-          const labels = entry.agent.labels ?? {};
-          const catId = labels["orchestra.category"] ?? "";
-          if (catId && catId === resolvedCategoryId) {
-            activeCategoryWorkerCount += 1;
+        const seenAgentIds = new Set<string>();
+        let cursor: string | undefined;
+        for (let pageIndex = 0; pageIndex < 10; pageIndex += 1) {
+          const listRes = await paseo.agents.list({
+            filter: {
+              statuses: ["running", "initializing"],
+              includeBackground: true,
+            },
+            includeBackground: true,
+            page: cursor ? { limit: 100, cursor } : { limit: 100 },
+          });
+          for (const entry of listRes.entries) {
+            if (seenAgentIds.has(entry.agent.id)) {
+              continue;
+            }
+            seenAgentIds.add(entry.agent.id);
+            const labels = entry.agent.labels ?? {};
+            const catId = labels["orchestra.category"] ?? "";
+            if (catId && catId === resolvedCategoryId) {
+              activeCategoryWorkerCount += 1;
+            }
+            if (labels["orchestra.gpu"] === "true" || gpuCategoryIds.has(catId)) {
+              totalActiveGpuWorkerCount += 1;
+            }
           }
-          if (labels["orchestra.gpu"] === "true" || gpuCategoryIds.has(catId)) {
-            totalActiveGpuWorkerCount += 1;
+          if (!listRes.pageInfo?.hasMore || !listRes.pageInfo.nextCursor) {
+            break;
           }
+          cursor = listRes.pageInfo.nextCursor;
         }
       } catch (error) {
         agentListFailed = true;
@@ -579,10 +669,7 @@ export default function contribute(server: PluginServerContext) {
           "",
           "쿼터 지갑 캐시:",
           ...(quotaSummaries.length > 0
-            ? quotaSummaries.map(
-                (q) =>
-                  `- ${q.label}: 세션 ${q.sessionRemainingPct !== null ? `${q.sessionRemainingPct.toFixed(1)}%` : "-"} / 주간 ${q.weeklyRemainingPct !== null ? `${q.weeklyRemainingPct.toFixed(1)}%` : "-"}`,
-              )
+            ? quotaSummaries.map((q) => `- ${q.label}: ${formatQuotaSummary(q)}`)
             : ["- 조회된 쿼터 캐시 없음"]),
         ].join("\n"),
         structuredContent: {
@@ -591,6 +678,113 @@ export default function contribute(server: PluginServerContext) {
           categories: currentSettings.values.categories,
           quotaPools: quotaSummaries,
         },
+      };
+    },
+  });
+
+  // 현재 Paseo에 준비된 프로바이더·모델 목록을 읽어 카테고리별 자동 추천 순위를 계산하는 도구
+  const recommendRankingsTool = defineAgentTool({
+    name: "recommend_orchestrator_rankings",
+    title: "오케스트레이터 모델 자동 추천",
+    description:
+      "현재 Paseo 호스트에서 사용 가능한 프로바이더와 모델 목록을 직접 읽어 작업 카테고리별 최적 모델 순위(1·2·3순위, 지갑 분산, 권한 모드, 사고 수준)를 자동 추천합니다.",
+    input: z.object({
+      strategy: autoRankStrategySchema
+        .default("balanced")
+        .describe("추천 성향: balanced(균형, 기본), quality(최고 성능), economy(속도·한도 절약)"),
+      category: z
+        .string()
+        .optional()
+        .describe("특정 카테고리 ID 또는 이름(비우면 전체 카테고리를 추천)"),
+      maxCandidates: z
+        .number()
+        .int()
+        .min(1)
+        .max(6)
+        .default(3)
+        .describe("카테고리별 추천 후보 수(기본 3)"),
+    }),
+    async execute(input, { paseo }) {
+      const [currentSettings, { entries }] = await Promise.all([
+        settings.read(),
+        readProvidersAndUsage(paseo),
+      ]);
+      const allCategories =
+        currentSettings.status === "ready"
+          ? currentSettings.values.categories
+          : DEFAULT_CATEGORIES;
+
+      let targetCategories = allCategories;
+      if (input.category) {
+        const matched = matchCategory(allCategories, input.category);
+        if (matched.kind === "exact" || matched.kind === "single") {
+          targetCategories = [matched.category];
+        } else {
+          return {
+            isError: true,
+            text: `"${input.category}" 카테고리를 정확히 찾지 못했습니다. category를 비우면 전체 카테고리를 추천합니다.`,
+          };
+        }
+      }
+
+      const result = recommendCategoryRankings({
+        providers: entries.map((entry) => ({
+          provider: entry.provider,
+          label: entry.label ?? entry.provider,
+          status: entry.status,
+          enabled: entry.enabled !== false,
+          modes: (entry.modes ?? []).map((m) => ({
+            id: m.id,
+            label: m.label,
+            isUnattended: m.isUnattended,
+          })),
+          defaultModeId: entry.defaultModeId ?? undefined,
+          models: (entry.models ?? []).map((m) => ({
+            id: m.id,
+            label: m.label,
+            description: m.description,
+            legacy: m.legacy,
+            isDefault: m.isDefault,
+            isSelectable: m.isSelectable,
+            contextWindowMaxTokens: m.contextWindowMaxTokens,
+            thinkingOptions: (m.thinkingOptions ?? []).map((t) => ({
+              id: t.id,
+              label: t.label,
+            })),
+            defaultThinkingOptionId: m.defaultThinkingOptionId ?? undefined,
+          })),
+        })),
+        categories: targetCategories,
+        strategy: input.strategy,
+        maxCandidates: input.maxCandidates,
+      });
+
+      const readySummary = result.detectedProviders
+        .filter((p) => p.ready && p.eligibleModelCount > 0)
+        .map((p) => `${p.label}(${p.eligibleModelCount}개)`)
+        .join(", ");
+      const changedCount = result.recommendations.filter((r) => r.changed).length;
+
+      const lines = [
+        `감지된 프로바이더: ${readySummary || "없음"} · 총 ${result.eligibleModelCount}개 최신 모델 · ${result.distinctPoolCount}개 한도 지갑`,
+        `추천 성향: ${result.strategy} · 현재 설정과 다른 카테고리: ${changedCount}/${result.recommendations.length}개`,
+        "",
+        ...result.recommendations.map((rec) => {
+          const chain = rec.candidates
+            .map(
+              (c, idx) =>
+                `${idx + 1}. ${c.provider}/${c.model}${c.thinkingOptionId ? `(${c.thinkingOptionId})` : ""}`,
+            )
+            .join(" → ");
+          return `- ${rec.categoryLabel} (${rec.categoryId})${rec.changed ? " [변경]" : ""}: ${chain || "(추천 불가)"}`;
+        }),
+        "",
+        "적용 방법: Paseo의 Settings → Plugins → Orchestrator 화면 상단 '모델 자동 추천' 카드에서 한 번에 적용할 수 있습니다.",
+      ];
+
+      return {
+        text: lines.join("\n"),
+        structuredContent: result,
       };
     },
   });
@@ -667,7 +861,7 @@ export default function contribute(server: PluginServerContext) {
       }
 
       const nextTools = request.capabilities.tools
-        ? [...request.tools, resolveRouteTool, getRankingsTool]
+        ? [...request.tools, resolveRouteTool, getRankingsTool, recommendRankingsTool]
         : request.tools;
 
       // 순위표 본문 대신 짧은 고정 문구만 넣어 설정 변경 시 세션이 계속 재시작되지 않도록 합니다.
