@@ -2,6 +2,14 @@
 
 "게임을 만들어 줘"와 같은 큰 요청을 분야별 팀으로 나누어 병렬로 처리합니다.
 
+## 설치
+
+```
+paseo plugin install git:MyProject-JS/paseo-orchestrator:paseo-studio
+```
+
+설정의 플러그인 화면에서 **소스에서 설치**를 골라 `git:`부터 시작하는 주소를 붙여 넣어도 됩니다. 업데이트는 `paseo plugin update paseo-studio`로 합니다.
+
 ## 사용 방법
 
 1. 입력창 위의 **Studio 꺼짐** 버튼을 눌러 켭니다. 기본은 꺼짐이며, 켠 워크스페이스에서만 동작합니다.
