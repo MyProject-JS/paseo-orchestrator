@@ -1,0 +1,9 @@
+{
+  "id": "paseo-studio",
+  "name": "Studio",
+  "description": "큰 요청을 분야별 팀장과 작업자에게 하향식으로 나누어 병렬로 처리합니다.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.22.4"
+  }
+}
