@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import Module from "node:module";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -13,6 +14,8 @@ const rootDir = path.resolve(__dirname, "..");
 // 실제 SDK를 로드하도록 테스트 빌드를 프로젝트 node_modules 아래에 둡니다.
 const tmpDir = fs.mkdtempSync(path.join(rootDir, "node_modules", ".paseo-orch-test-"));
 process.once("exit", () => fs.rmSync(tmpDir, { recursive: true, force: true }));
+// 실행 중인 플러그인의 배정 연결과 주소가 겹치지 않게 합니다.
+process.env.PASEO_HOME = tmpDir;
 const outDir = path.join(tmpDir, "out");
 const tsconfigPath = path.join(tmpDir, "tsconfig.json");
 fs.writeFileSync(
@@ -63,6 +66,7 @@ const { matchCategory, resolveCandidateForCategory } = requireCjs(
 const { loadToolServerRegistry, selectToolServers } = requireCjs(
   path.join(outDir, "server", "tool-servers.js"),
 );
+const { routeLinkPath } = requireCjs(path.join(outDir, "server", "route-link.js"));
 const { WorkerHealthTracker } = requireCjs(path.join(outDir, "server", "telemetry.js"));
 
 const baseSettings = () => ({
@@ -1579,4 +1583,131 @@ test("32. 검수·탐색 작업에는 읽기 전용 지시만 붙고, 새 카테
     inferVerification({ id: "custom", label, description, requiresLocalGpu: false });
   assert.equal(infer("3D 출력 검수", "블렌더 메시 확인"), "visual");
   assert.equal(infer("코드 리뷰", "변경 사항 검수"), "audit");
+});
+
+test("33. 다른 플러그인도 배정 연결로 같은 한도·최근 실패·GPU 기준을 적용받는다", async () => {
+  const hooks = new Map();
+  const cleanup = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", revision: "r", values: baseSettings() }),
+      subscribe: () => () => {},
+    }),
+    handle: () => {},
+    addHook: (name, handler) => hooks.set(name, handler),
+  });
+  const workspaces = { off: "wks_off" };
+  const created = new Map();
+  let listDelay = 0;
+  const paseo = {
+    providers: {
+      snapshot: async () => ({ entries: FULL_HOST_PROVIDERS }),
+      listUsage: async () => ({ fetchedAt: "2026-12-30T03:00:00Z", providers: [] }),
+    },
+    agents: {
+      list: async () => {
+        await new Promise((resolve) => setTimeout(resolve, listDelay));
+        return { entries: [], pageInfo: { hasMore: false } };
+      },
+      ref: (id) => ({
+        refresh: async () => ({
+          agent: { provider: "claude", model: "claude-opus-5-6", labels: created.get(id) ?? {}, workspaceId: workspaces[id] ?? "wks_test" },
+        }),
+      }),
+    },
+  };
+  const ask = (message) =>
+    new Promise((resolve, reject) => {
+      const socket = net.connect(routeLinkPath());
+      let text = "";
+      socket.on("connect", () => socket.write(`${typeof message === "string" ? message : JSON.stringify(message)}\n`));
+      socket.on("data", (chunk) => (text += chunk));
+      socket.on("error", reject);
+      socket.on("close", () => resolve(JSON.parse(text)));
+    });
+  const route = (category, extra = {}) =>
+    ask({ type: "route", callerAgentId: "studio", category, taskSummary: "작업", ...extra });
+  const model = ({ choice }) => `${choice.provider}/${choice.model}`;
+
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal((await route("coding")).status, "unready");
+    const failed = { kind: "failed", error: { message: "usage limit reached" } };
+    await hooks.get("agent.turn.after")({ agent: { id: "none" }, outcome: failed }, { paseo });
+
+    const coding = await route("coding");
+    assert.equal(model(coding), "claude/claude-opus-5-6");
+    assert.match(coding.rules.join(), /결과 확인/);
+    assert.doesNotMatch(coding.rules.join(), /마지막 줄 형식|ORCHESTRA_WORKER/);
+    assert.equal((await route("coding", { callerAgentId: "off" })).status, "inactive");
+    assert.equal((await route("없는 유형")).status, "inactive");
+    assert.equal((await ask("{")).status, "inactive");
+    assert.equal(model(await route("code-review", { authorModels: ["claude/claude-opus-5-6"] })), "antigravity/gemini-4-neon");
+
+    // 한도 소진으로 실패하면 같은 지갑을 쓰는 모델도 건너뜁니다.
+    const failures = [
+      { model: "antigravity/gemini-4-neon", error: "usage limit reached" },
+      { model: "claude/claude-opus-5-6", error: "connection timeout" },
+    ];
+    const gpu = await route("blender-3d", { failures, excludeCandidates: failures.map((entry) => entry.model) });
+    assert.equal(model(gpu), "antigravity/claude-sonnet-5-5");
+
+    // 앞에서 예약한 GPU 자리를 돌려주어야 다음 작업이 시작됩니다.
+    assert.equal((await route("image-generate")).status, "busy");
+    await ask({ type: "release", routeId: gpu.routeId });
+    const image = await route("image-generate");
+    assert.equal(image.status, "ok");
+
+    // 에이전트를 만들지 못한 실패가 이어지면 그 모델을 쉬게 합니다.
+    for (let count = 0; count < 3; count += 1) {
+      const { routeId, ...assigned } = await route("coding");
+      assert.equal(model(assigned), "claude/claude-opus-5-6");
+      await ask({ type: "release", routeId, error: "Unknown model ID" });
+    }
+    assert.equal(model(await route("coding")), "antigravity/gemini-4-neon");
+
+    // 실행하지 않고 돌려준 배정은 작성자로 남지 않습니다.
+    const unused = await route("ui-web", { callerAgentId: "author" });
+    await ask({ type: "release", routeId: unused.routeId });
+    assert.equal((await route("code-review", { callerAgentId: "author" })).status, "ok");
+
+    // 배정을 기다리다 끊으면 예약도 풀립니다.
+    await ask({ type: "release", routeId: image.routeId });
+    await new Promise((resolve) => {
+      const socket = net.connect(routeLinkPath(), () => {
+        socket.write(`${JSON.stringify({ type: "route", callerAgentId: "studio", category: "blender-3d", taskSummary: "작업" })}\n`);
+        setTimeout(() => socket.destroy(), 20);
+      });
+      socket.on("close", resolve);
+      listDelay = 80;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    listDelay = 0;
+    const first = await route("blender-3d", { excludeCandidates: ["claude/claude-opus-5-6"] });
+    assert.equal(first.status, "ok");
+
+    // 에이전트가 생기는 순간과 겹쳐 읽은 목록에 그 에이전트가 없어도 GPU를 두 번 배정하지 않습니다.
+    listDelay = 60;
+    const overlapping = route("image-generate");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    created.set("gpu-1", { "orchestra.role": "worker", "orchestra.route": first.routeId });
+    await hooks.get("agent.create.after")({ agent: { id: "gpu-1", workspaceId: "wks_test" } }, { paseo });
+    assert.equal((await overlapping).status, "busy");
+    listDelay = 0;
+    const afterFinish = await route("image-generate");
+    assert.equal(afterFinish.status, "ok");
+
+    // 팀장은 배정 도구 없이 열리고, 결과는 집계됩니다.
+    const lead = { "orchestra.role": "lead", "orchestra.route": "rt_lead" };
+    const opened = await hooks.get("agent.open.before")(
+      { request: { purpose: "interactive", reason: "create", agentId: "lead", workspaceId: "wks_test", labels: lead, capabilities: { tools: true }, tools: [] } },
+      { paseo },
+    );
+    assert.equal(opened, undefined);
+
+    assert.equal((await ask("가".repeat(70_000))).status, "inactive");
+    const all = await Promise.all([route("coding"), route("coding", { excludeCandidates: ["x/y"] })]);
+    assert.deepEqual(all.map(({ status }) => status), ["ok", "ok"]);
+  } finally {
+    cleanup();
+  }
 });

@@ -215,7 +215,21 @@ export function buildWorkerBriefPrefix(
     `[ORCHESTRA_WORKER] 당신은 오케스트레이터가 "${category.label}" (${rank}순위) 작업으로 배정한 단일 하위 작업자입니다.`,
     "- 재위임 및 타 에이전트 호출 금지: 다른 에이전트를 생성(create_agent)하거나 호출(send_agent_prompt)하지 말고 맡은 작업만 직접 수행하세요. 마지막 답변에 작업 결과를 정리해 적으면 부모 에이전트에게 자동으로 전달됩니다. 보고는 한국어로 쓰세요.",
     "- 확인 창 없이 실행되는 설정입니다. 맡은 작업에 필요한 파일 수정은 그대로 하되, 삭제, 프로그램 설치, 시스템 설정 변경, 실행 중인 프로그램 종료는 지시문에 적힌 것만 하세요. 애매하면 하지 말고 보고하세요.",
+    ...buildCategoryRules(category, inputFiles, [VERIFICATION_LAST_LINE]),
   ];
+  return lines.join("\n");
+}
+
+const VERIFICATION_LAST_LINE =
+  '- 마지막 줄 형식: "검증: 통과 | 실패 | 미실시 — 근거" 중 하나로 끝내세요. 확인하지 않은 것을 통과로 적지 마세요.';
+
+/** 작업 유형에 따라 달라지는 지시. 보고 형식은 호출하는 쪽이 정합니다. */
+export function buildCategoryRules(
+  category: OrchestratorCategory,
+  inputFiles: readonly string[] = [],
+  reportFormat: readonly string[] = [],
+): string[] {
+  const lines: string[] = [];
 
   const isImageTask =
     category.id.includes("image") ||
@@ -255,7 +269,7 @@ export function buildWorkerBriefPrefix(
   } else if (category.verification !== "none") {
     lines.push(
       `- 결과 확인: ${VERIFICATION_STEPS[category.verification]} 문제가 있으면 고친 뒤 다시 확인하되, 두 번 고쳐도 해결되지 않으면 실패로 보고하세요.`,
-      "- 마지막 줄 형식: \"검증: 통과 | 실패 | 미실시 — 근거\" 중 하나로 끝내세요. 확인하지 않은 것을 통과로 적지 마세요.",
+      ...reportFormat,
     );
   }
 
@@ -269,7 +283,7 @@ export function buildWorkerBriefPrefix(
     );
   }
 
-  return lines.join("\n");
+  return lines;
 }
 
 /**

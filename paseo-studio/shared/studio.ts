@@ -89,6 +89,10 @@ export interface RunState {
   lastError: string | null;
   startedAt: number | null;
   endedAt: number | null;
+  /** 모델별로 실패한 이유 */
+  failures?: { model: string; error: string }[];
+  /** GPU처럼 다른 작업이 쓰는 자리가 나기를 기다리는 상태 */
+  waiting?: { reason: string; until: number } | null;
 }
 
 export type TaskStatus = "pending" | "running" | "done" | "failed" | "blocked";

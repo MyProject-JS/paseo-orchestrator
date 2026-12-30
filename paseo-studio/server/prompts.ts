@@ -119,6 +119,11 @@ export function workerBrief(project: Project, department: Department, task: Task
   );
 }
 
+/** paseo-orchestrator가 작업 유형마다 정한 도구·확인 규칙을 지시문 끝에 붙입니다. */
+export function withCategoryRules(brief: string, rules: readonly string[]): string {
+  return compose(brief, section("이 작업 유형의 규칙", rules.length > 0 ? rules.join("\n") : null));
+}
+
 export function reviewerBrief(project: Project): string {
   return compose(
     `당신은 "${project.title}"의 독립 검수자입니다. 제작에 참여하지 않았습니다. 완성품을 실제로 실행해 합격 기준을 하나씩 판정하십시오.`,

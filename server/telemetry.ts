@@ -29,6 +29,8 @@ const QUOTA_ERROR_COOLDOWN_MS = 10 * 60_000; // 10분
 const QUOTA_ERROR_PATTERN =
   /ai credits balance is too low|usage limit|rate limit|quota exceeded|insufficient_quota|too many requests|\b429\b/i;
 
+export const isQuotaError = (message: string) => QUOTA_ERROR_PATTERN.test(message);
+
 export class WorkerHealthTracker {
   private readonly workers = new Map<string, string>();
   // 모델 확인이 첫 턴보다 늦을 수 있어 시작 시각은 따로 보관합니다.

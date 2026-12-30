@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -40,6 +41,8 @@ const { checkNodes, normalizeRelativePath, pathsOverlap } = load(path.join(outDi
 const { chooseModel, preferOtherVendor, CategoryCatalog } = load(path.join(outDir, "server/models.js"));
 const { ProjectStore } = load(path.join(outDir, "server/store.js"));
 const { WorkspaceGuard } = load(path.join(outDir, "server/workspace.js"));
+const { OrchestraLink, routeLinkPath } = load(path.join(outDir, "server/orchestra.js"));
+const { PaseoGateway } = load(path.join(outDir, "server/gateway.js"));
 const { createTools } = load(path.join(outDir, "server/tools.js"));
 const contribute = load(path.join(outDir, "index.server.js")).default;
 
@@ -71,8 +74,9 @@ const taskInput = (id, extra = {}) => ({
 });
 const report = (status = "done") => ({ status, summary: "요약", files: [], verification: "확인함", issues: [] });
 
-function setup({ settings = {}, models = ["p/a", "p/b", "p/c"], failLaunch = () => null } = {}) {
+function setup({ settings = {}, models = ["p/a", "p/b", "p/c"], failLaunch = () => null, wait = () => null } = {}) {
   const launched = [];
+  const released = [];
   const sent = [];
   const stopped = [];
   const engine = new StudioEngine({
@@ -80,14 +84,18 @@ function setup({ settings = {}, models = ["p/a", "p/b", "p/c"], failLaunch = () 
     describeCategories: () => "",
     onChange: () => {},
     gateway: {
-      async pickModel(_category, excluded) {
-        const key = models.find((model) => !excluded.includes(model));
-        return key ? { provider: key.split("/")[0], model: key.split("/")[1] } : null;
+      async pickModel(request) {
+        const reason = wait(request);
+        if (reason) return { wait: reason };
+        const key = models.find((model) => !request.excluded.includes(model));
+        return key ? { choice: { provider: key.split("/")[0], model: key.split("/")[1] } } : null;
       },
-      async launch(request) {
-        const error = failLaunch(request);
+      release: (assignment) => released.push(assignment),
+      async launch({ assignment, ...request }) {
+        const launching = { ...request, choice: assignment.choice };
+        const error = failLaunch(launching);
         if (error) throw new Error(error);
-        launched.push(request);
+        launched.push(launching);
       },
       async send(agentId, text) {
         sent.push({ agentId, text });
@@ -115,7 +123,7 @@ function setup({ settings = {}, models = ["p/a", "p/b", "p/c"], failLaunch = () 
     await tick();
   };
   const titles = () => launched.map((request) => request.title);
-  return { engine, launched, sent, stopped, start, finish, submit, titles };
+  return { engine, launched, released, sent, stopped, start, finish, submit, titles };
 }
 
 test("경로는 작업 폴더 안의 상대 경로만 받고 겹침을 폴더 단위로 판단한다", () => {
@@ -217,6 +225,7 @@ test("실패하면 다른 모델로 다시 시도하고, 계속 실패하면 뒤
   s.engine.turnEnded(s.launched[0].agentId, { kind: "failed", message: "한도 초과" });
   await tick();
   assert.equal(s.launched[1].choice.model, "b");
+  assert.deepEqual(project.departments[0].run.failures, [{ model: "p/a", error: "한도 초과" }]);
   s.engine.turnEnded(s.launched[1].agentId, { kind: "failed", message: "한도 초과" });
   await tick();
   assert.deepEqual(project.departments.map((d) => d.status), ["failed", "blocked"]);
@@ -313,6 +322,20 @@ test("저장한 프로젝트를 불러와 이어서 진행한다", async () => {
   restored.engine.restore(await new ProjectStore(dir).loadAll());
   await restored.finish(s.launched[0].agentId);
   assert.equal(restored.engine.get(project.id).status, "integrating");
+});
+
+test("다른 프로그램이 읽는 중이라 저장이 막히면 잠시 뒤 다시 저장한다", { skip: process.platform !== "win32" }, async () => {
+  const dir = path.join(buildDir, "locked");
+  const store = new ProjectStore(dir);
+  await store.loadAll();
+  store.save({ id: "x", status: "running" });
+  await store.flush();
+  const target = path.join(dir, "x.json");
+  const reader = fs.openSync(target, "r");
+  setTimeout(() => fs.closeSync(reader), 60);
+  store.save({ id: "x", status: "done" });
+  await store.flush();
+  assert.equal(JSON.parse(fs.readFileSync(target, "utf8")).status, "done");
 });
 
 test("준비된 모델 중 제외되지 않은 첫 순위를 고르고, 순위표가 없으면 빈 목록으로 동작한다", async () => {
@@ -425,6 +448,113 @@ test("검수 중에 중지하면 검수자를 멈춘다", async () => {
   await tick();
   s.engine.cancel(project.id);
   assert.deepEqual(s.stopped, [s.launched.at(-1).agentId]);
+});
+
+test("자리가 없으면 실패로 세지 않고 기다렸다가 시작한다", async () => {
+  let busy = true;
+  const s = setup({ settings: { maxAttempts: 1 }, wait: ({ taskSummary }) => (busy && taskSummary === "render" ? "GPU 사용 중" : null) });
+  const project = await s.start([
+    department("code", { tasks: [taskInput("render", { requiresGpu: true }), taskInput("logic")] }),
+  ]);
+  await tick();
+  const [render] = project.departments[0].tasks;
+  assert.deepEqual(s.titles(), ["logic"]);
+  assert.equal(render.status, "pending");
+  assert.equal(render.run.attempts, 0);
+  assert.equal(s.engine.view(project).departments[0].tasks[0].note, "GPU 사용 중");
+  s.engine.pump();
+  await tick();
+  assert.deepEqual(s.titles(), ["logic"]);
+
+  const cancelled = setup({ wait: () => "GPU 사용 중" });
+  const stopped = await cancelled.start([department("code", { tasks: [taskInput("render")] })]);
+  await tick();
+  cancelled.engine.cancel(stopped.id);
+  assert.equal(cancelled.engine.view(stopped).departments[0].tasks[0].note, null);
+
+  busy = false;
+  render.run.waiting.until = 0;
+  s.engine.pump();
+  await tick();
+  assert.deepEqual(s.titles(), ["logic", "render"]);
+  assert.equal(render.run.waiting, null);
+  assert.doesNotMatch(s.launched[1].prompt, /GPU 사용 중/);
+});
+
+test("모델을 고르는 사이에 중지하면 예약한 자리를 돌려준다", async () => {
+  const s = setup();
+  const project = s.engine.propose({ title: "게임", goal: "g", contracts: "c", acceptance: ["a"], departments: [department("a")] }, DIRECTOR);
+  s.engine.approve(project.id);
+  s.engine.cancel(project.id);
+  await tick();
+  assert.equal(s.launched.length, 0);
+  assert.equal(s.released.length, 1);
+});
+
+test("오케스트레이터의 배정을 그대로 쓰고, 없거나 꺼져 있으면 순위표로 고른다", async (t) => {
+  const home = fs.mkdtempSync(path.join(buildDir, "home-"));
+  const received = [];
+  let reply;
+  const server = net.createServer((socket) =>
+    socket.on("data", (data) => {
+      received.push(JSON.parse(data));
+      socket.end(JSON.stringify(reply) + "\n");
+    }),
+  );
+  const created = [];
+  const fail = { create: false };
+  const gateway = new PaseoGateway(new CategoryCatalog(home), new WorkspaceGuard(path.join(home, "data")), new OrchestraLink(routeLinkPath(home)));
+  gateway.connect({
+    providers: { snapshot: async () => ({ entries: [{ provider: "p", status: "ready", models: [] }] }) },
+    agents: {
+      create: async (request) => {
+        if (fail.create) throw new Error("실패");
+        created.push(request);
+      },
+    },
+  });
+  const request = {
+    callerAgentId: "director", category: "blender-3d", taskSummary: "차", excluded: ["x/y"], failures: [{ model: "x/y", error: "usage limit".padEnd(9000, ".") }],
+    director: { provider: "p", model: "base" }, independent: false,
+  };
+  assert.deepEqual(await gateway.pickModel(request), { choice: request.director });
+
+  await new Promise((resolve) => server.listen(routeLinkPath(home), resolve));
+  t.after(() => server.close());
+  reply = { status: "busy", message: "GPU 사용 중" };
+  assert.deepEqual(await gateway.pickModel(request), { wait: "GPU 사용 중" });
+  assert.deepEqual(received[0], {
+    type: "route", callerAgentId: "director", category: "blender-3d", taskSummary: "차",
+    excludeCandidates: ["x/y"], failures: [{ model: "x/y", error: "usage limit".padEnd(500, ".") }], authorModels: ["p/base"],
+  });
+  reply = { status: "inactive", message: "꺼짐" };
+  assert.deepEqual(await gateway.pickModel(request), { choice: request.director });
+  // 잠깐의 오류는 기다리고, 계속되면 순위표로 진행합니다.
+  reply = { status: "unready", message: "준비 중" };
+  assert.deepEqual(await gateway.pickModel(request), { wait: "준비 중" });
+  reply = "깨진 응답";
+  assert.match((await gateway.pickModel(request)).wait, /응답을 기다/);
+  assert.deepEqual(await gateway.pickModel(request), { choice: request.director });
+
+  const labels = { "orchestra.role": "worker", "orchestra.depth": "1", "orchestra.route": "rt_1", "orchestra.category": "blender-3d" };
+  reply = { status: "ok", routeId: "rt_1", choice: { provider: "q", model: "m" }, labels, rules: ["- 전용 도구: blender"] };
+  const assignment = await gateway.pickModel(request);
+  const launch = (role) =>
+    gateway.launch({ agentId: role, parentAgentId: "director", role, title: "t", prompt: "지시", cwd: home, category: "blender-3d", requiresGpu: true, assignment });
+  await launch("worker");
+  assert.equal(created[0].config.provider, "q/m");
+  assert.match(created[0].prompt, /^지시[\s\S]*전용 도구: blender/);
+  assert.equal(created[0].labels["orchestra.route"], "rt_1");
+  assert.equal(created[0].labels["orchestra.gpu"], "true");
+  await launch("lead");
+  assert.equal(created[1].labels["orchestra.role"], "lead");
+  assert.equal(created[1].labels["orchestra.route"], "rt_1");
+  assert.equal(created[1].prompt, "지시");
+
+  fail.create = true;
+  await assert.rejects(launch("worker"), /실패/);
+  while (received.at(-1).type !== "release") await tick();
+  assert.deepEqual(received.at(-1), { type: "release", routeId: "rt_1", error: "실패" });
 });
 
 test("검수자는 다른 회사의 모델을 먼저 고른다", () => {

@@ -10,7 +10,8 @@ Configure ranked fallback models per task category inside Paseo and let the main
 4. When the main agent prepares to delegate work, it calls `resolve_orchestrator_route`, which evaluates configured rankings, provider availability, cached quota thresholds, and local GPU concurrency limits, then returns ready-to-use `create_agent` arguments and a worker guard prefix. You can also ask the agent to run `recommend_orchestrator_rankings` to inspect auto-recommended rankings for your currently available models.
 5. Each category can also carry a harness: tool servers to attach to the worker (`toolServers`), a completion check the worker must report (`verification`: code, visual, sources, or a read-only audit), and `crossVendorReview`, which prefers a reviewer from a different vendor than the author. Failed or unverified work is retried on the next rank by passing the previous `routeId` as `retryOf`.
 6. Models that fail three turns in a row, or hit a usage limit once, rest for a short cooldown while the next rank is used. This can be turned off, and results can be reset in Settings.
-7. Spawned workers appear in the native Subagents track and log a one-line routing summary row to the parent timeline.
+7. Other plugins on the same host can request the same routing through a local link (named pipe on Windows, socket file elsewhere). `paseo-studio` uses it, so quotas, recent failures, GPU slots, tool servers, and completion checks apply to its workers too.
+8. Spawned workers appear in the native Subagents track and log a one-line routing summary row to the parent timeline.
 
 ## Data and limits
 

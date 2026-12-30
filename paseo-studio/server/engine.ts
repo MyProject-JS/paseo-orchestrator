@@ -43,18 +43,32 @@ export interface LaunchRequest {
   cwd: string;
   category: string;
   requiresGpu: boolean;
+  assignment: Assignment;
+}
+
+/** 배정된 모델. `route`는 paseo-orchestrator가 배정했을 때만 있습니다. */
+export interface Assignment {
   choice: ModelChoice;
+  route?: { id: string; labels: Record<string, string>; rules: string[] };
+}
+
+export interface ModelRequest {
+  callerAgentId: string;
+  category: string;
+  taskSummary: string;
+  excluded: readonly string[];
+  failures: readonly { model: string; error: string }[];
+  director: ModelChoice;
+  /** 총괄과 다른 회사의 모델을 먼저 고릅니다. */
+  independent: boolean;
 }
 
 /** 엔진이 Paseo에 요청하는 동작 */
 export interface AgentGateway {
-  /** `independentOf`를 주면 그 모델과 다른 회사의 모델을 먼저 고릅니다. */
-  pickModel(
-    category: string,
-    excluded: readonly string[],
-    fallback: ModelChoice,
-    independentOf?: ModelChoice,
-  ): Promise<ModelChoice | null>;
+  /** 자리가 날 때까지 기다려야 하면 이유를, 쓸 수 있는 모델이 없으면 null을 돌려줍니다. */
+  pickModel(request: ModelRequest): Promise<Assignment | { wait: string } | null>;
+  /** 배정받았지만 쓰지 않게 된 자리를 돌려줍니다. */
+  release(assignment: Assignment): void;
   launch(request: LaunchRequest): Promise<void>;
   send(agentId: string, text: string): Promise<void>;
   stop(agentId: string): Promise<void>;
@@ -75,6 +89,9 @@ type Located =
 export class StudioError extends Error {}
 
 const MAX_TASKS_PER_DEPARTMENT = 30;
+const WAIT_MS = 15_000;
+
+const isWaiting = (run: RunState) => (run.waiting?.until ?? 0) > Date.now();
 
 const newRun = (): RunState => ({
   agentId: null,
@@ -473,7 +490,9 @@ export class StudioEngine {
 
   view(project: Project): ProjectView {
     const note = (node: Department | Task) =>
-      isSettled(node.status) ? (node.report?.summary ?? node.run.lastError) : node.run.lastError;
+      isSettled(node.status)
+        ? (node.report?.summary ?? node.run.lastError)
+        : (node.run.waiting?.reason ?? node.run.lastError);
     // 중지하거나 폐기한 프로젝트에서 끝나지 않은 항목은 프로젝트의 상태로 보여 줍니다.
     const stopped = project.status === "cancelled" || project.status === "discarded";
     const shown = (status: string) => (stopped && !isSettled(status) ? project.status : status);
@@ -488,7 +507,7 @@ export class StudioEngine {
         const result = project.review.verdict?.results.find(({ criterion }) => criterion === index + 1);
         return { text, passed: result?.passed ?? null, evidence: result?.evidence ?? null };
       }),
-      review: { model: project.review.run.model, note: project.review.note },
+      review: { model: project.review.run.model, note: project.review.note ?? project.review.run.waiting?.reason ?? null },
       departments: project.departments.map((department) => ({
         id: department.id,
         role: department.role,
@@ -565,6 +584,7 @@ export class StudioEngine {
     project.status = status;
     project.closingSummary = summary;
     for (const run of this.runsOf(project)) {
+      run.waiting = null;
       if (run.active && run.agentId) {
         run.active = false;
         run.endedAt = Date.now();
@@ -629,6 +649,7 @@ export class StudioEngine {
     }
     if (run.model) {
       run.excludedModels.push(run.model);
+      run.failures = [...(run.failures ?? []), { model: run.model, error: message }];
     }
     if (run.agentId) {
       this.deps.gateway.forget(run.agentId);
@@ -699,7 +720,7 @@ export class StudioEngine {
     const leads: (() => void)[] = [];
     const workers: (() => void)[] = [];
     for (const project of this.liveProjects()) {
-      if (project.status === "verifying" && !project.review.run.active) {
+      if (project.status === "verifying" && !project.review.run.active && !isWaiting(project.review.run)) {
         reviews.push(() => this.startReviewer(project));
       }
       if (project.status !== "running") {
@@ -708,11 +729,15 @@ export class StudioEngine {
       for (const department of project.departments) {
         if (department.needsWake) {
           reviews.push(() => this.wakeLead(project, department));
-        } else if (department.status === "pending" && this.dependenciesDone(department, project.departments)) {
+        } else if (
+          department.status === "pending" &&
+          !isWaiting(department.run) &&
+          this.dependenciesDone(department, project.departments)
+        ) {
           leads.push(() => this.startLead(project, department));
         }
         for (const task of department.tasks) {
-          if (department.status !== "pending" && !isSettled(department.status) && task.status === "pending" && this.dependenciesDone(task, department.tasks)) {
+          if (department.status !== "pending" && !isSettled(department.status) && task.status === "pending" && !isWaiting(task.run) && this.dependenciesDone(task, department.tasks)) {
             workers.push(() => this.startWorker(project, department, task));
           }
         }
@@ -797,32 +822,43 @@ export class StudioEngine {
     });
   }
 
-  private start(project: Project, run: RunState, request: Omit<LaunchRequest, "agentId" | "choice">) {
+  private start(project: Project, run: RunState, request: Omit<LaunchRequest, "agentId" | "assignment">) {
     const agentId = randomUUID();
     run.agentId = agentId;
     run.active = true;
     run.nudged = false;
     run.attempts += 1;
     run.startedAt = Date.now();
+    run.waiting = null;
     this.changed(project);
 
     const launch = async () => {
-      const choice = await this.deps.gateway.pickModel(
-        request.category,
-        run.excludedModels,
-        project.directorModel,
-        request.role === "reviewer" ? project.directorModel : undefined,
-      );
-      if (!choice) {
+      const assignment = await this.deps.gateway.pickModel({
+        callerAgentId: request.parentAgentId,
+        category: request.category,
+        taskSummary: request.title,
+        excluded: run.excludedModels,
+        failures: run.failures ?? [],
+        director: project.directorModel,
+        independent: request.role === "reviewer",
+      });
+      if (!run.active || run.agentId !== agentId) {
+        if (assignment && "choice" in assignment) {
+          this.deps.gateway.release(assignment);
+        }
+        return;
+      }
+      if (!assignment) {
         run.attempts = this.deps.settings().maxAttempts;
         throw new Error("사용할 수 있는 모델이 남아 있지 않습니다.");
       }
-      if (!run.active || run.agentId !== agentId) {
+      if ("wait" in assignment) {
+        this.postpone(agentId, assignment.wait);
         return;
       }
-      run.model = modelKey(choice);
+      run.model = modelKey(assignment.choice);
       this.changed(project);
-      await this.deps.gateway.launch({ ...request, agentId, choice });
+      await this.deps.gateway.launch({ ...request, agentId, assignment });
       // 만드는 동안 중지되었으면 방금 생긴 에이전트도 멈춥니다.
       if (!isOpen(project.status)) {
         await this.deps.gateway.stop(agentId);
@@ -831,6 +867,25 @@ export class StudioEngine {
     void launch().catch((error) => {
       this.turnEnded(agentId, { kind: "failed", message: errorMessage(error) });
     });
+  }
+
+  /** 실패로 세지 않고 되돌려 두었다가 잠시 뒤 다시 시작합니다. */
+  private postpone(agentId: string, reason: string) {
+    const found = this.locate(agentId);
+    if (!found) {
+      return;
+    }
+    const { run } = found;
+    run.active = false;
+    run.agentId = null;
+    run.attempts -= 1;
+    run.waiting = { reason, until: Date.now() + WAIT_MS };
+    if (found.role !== "reviewer") {
+      (found.role === "worker" ? found.task : found.department).status = "pending";
+    }
+    this.changed(found.project);
+    setTimeout(() => this.pump(), WAIT_MS + 50).unref();
+    this.pump();
   }
 
   private deliver(agentId: string, text: string) {

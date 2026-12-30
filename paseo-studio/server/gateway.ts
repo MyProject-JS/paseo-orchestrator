@@ -1,7 +1,9 @@
 import type { AgentToolContext } from "@getpaseo/plugin/server";
-import { PROJECT_CARD_KIND, PROJECT_CARD_VERSION, type ModelChoice, type Project } from "../shared/studio";
-import type { AgentGateway, LaunchRequest } from "./engine";
+import { PROJECT_CARD_KIND, PROJECT_CARD_VERSION, type Project } from "../shared/studio";
+import { modelKey, type AgentGateway, type Assignment, type LaunchRequest, type ModelRequest } from "./engine";
 import { chooseModel, preferOtherVendor, type CategoryCatalog, type ProviderState } from "./models";
+import type { OrchestraLink } from "./orchestra";
+import { withCategoryRules } from "./prompts";
 import type { WorkspaceGuard } from "./workspace";
 
 export type Paseo = AgentToolContext["paseo"];
@@ -14,6 +16,17 @@ export type AgentCondition =
 
 const PROVIDER_WAIT_MS = 3000;
 
+/** paseo-orchestrator가 재위임을 막고, 전용 도구를 붙이고, GPU 작업 수를 함께 셀 수 있게 합니다. */
+function orchestraLabels({ role, category, requiresGpu, assignment }: LaunchRequest): Record<string, string> {
+  return {
+    "orchestra.category": category,
+    "orchestra.gpu": String(requiresGpu),
+    ...assignment.route?.labels,
+    // 작업자로 표시하면 그 아래에 에이전트를 만들 수 없으므로 팀장은 따로 표시합니다.
+    "orchestra.role": role === "lead" ? "lead" : "worker",
+  };
+}
+
 /** 엔진의 요청을 Paseo API 호출로 바꿉니다. */
 export class PaseoGateway implements AgentGateway {
   private paseo: Paseo | null = null;
@@ -21,6 +34,7 @@ export class PaseoGateway implements AgentGateway {
   constructor(
     private readonly catalog: CategoryCatalog,
     private readonly guard: WorkspaceGuard,
+    private readonly orchestra: OrchestraLink,
   ) {}
 
   /** Paseo 연결은 훅과 도구에서만 받을 수 있어, 처음 받은 것을 계속 씁니다. */
@@ -34,34 +48,63 @@ export class PaseoGateway implements AgentGateway {
     return this.paseo !== null;
   }
 
-  async pickModel(
-    category: string,
-    excluded: readonly string[],
-    fallback: ModelChoice,
-    independentOf?: ModelChoice,
-  ) {
+  /** paseo-orchestrator가 켜져 있으면 배정을 맡기고, 아니면 순위표만 읽어 직접 고릅니다. */
+  async pickModel(request: ModelRequest): Promise<Assignment | { wait: string } | null> {
+    const { category, excluded, director } = request;
+    const reply = category
+      ? await this.orchestra.route({
+          callerAgentId: request.callerAgentId,
+          category,
+          taskSummary: request.taskSummary,
+          excludeCandidates: excluded,
+          failures: request.failures,
+          authorModels: [modelKey(director)],
+        })
+      : null;
+    if (reply?.status === "ok") {
+      return { choice: reply.choice, route: { id: reply.routeId, labels: reply.labels, rules: reply.rules } };
+    }
+    if (reply?.status === "busy") {
+      return { wait: reply.message };
+    }
     await this.catalog.refresh();
-    const ranked = this.catalog.find(category)?.candidates ?? [];
-    const candidates = [...ranked, fallback];
-    return chooseModel(
-      independentOf ? preferOtherVendor(candidates, independentOf) : candidates,
+    const ranked = reply?.status === "exhausted" ? [] : (this.catalog.find(category)?.candidates ?? []);
+    const candidates = [...ranked, director];
+    const choice = chooseModel(
+      request.independent ? preferOtherVendor(candidates, director) : candidates,
       excluded,
       await this.providers(),
     );
+    return choice && { choice };
+  }
+
+  release({ route }: Assignment, error?: string) {
+    if (route) {
+      this.orchestra.release(route.id, error);
+    }
   }
 
   async launch(request: LaunchRequest) {
-    const { choice } = request;
     if (request.role === "worker") {
       await this.guard.begin(request.agentId, request.cwd);
     }
+    try {
+      await this.create(request);
+    } catch (error) {
+      this.release(request.assignment, error instanceof Error ? error.message : String(error));
+      throw error;
+    }
+  }
+
+  private async create(request: LaunchRequest) {
+    const { choice, route } = request.assignment;
     const create = () =>
       this.api().agents.create({
         agentId: request.agentId,
         parent: request.parentAgentId,
         cwd: request.cwd,
         title: request.title,
-        prompt: request.prompt,
+        prompt: request.role === "worker" ? withCategoryRules(request.prompt, route?.rules ?? []) : request.prompt,
         config: {
           provider: `${choice.provider}/${choice.model}`,
           ...(choice.modeId ? { modeId: choice.modeId } : {}),
@@ -69,14 +112,7 @@ export class PaseoGateway implements AgentGateway {
         },
         labels: {
           "studio.role": request.role,
-          // paseo-orchestrator가 재위임을 막고 GPU 작업 수를 함께 셀 수 있게 합니다.
-          ...(request.role !== "lead"
-            ? {
-                "orchestra.role": "worker",
-                "orchestra.category": request.category,
-                "orchestra.gpu": String(request.requiresGpu),
-              }
-            : {}),
+          ...orchestraLabels(request),
         },
       });
     try {

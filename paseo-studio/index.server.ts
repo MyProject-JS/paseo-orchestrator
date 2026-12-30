@@ -13,6 +13,7 @@ import {
 import { StudioEngine, StudioError, type TurnOutcome } from "./server/engine";
 import { PaseoGateway, type Paseo } from "./server/gateway";
 import { CategoryCatalog } from "./server/models";
+import { OrchestraLink, routeLinkPath } from "./server/orchestra";
 import { DIRECTOR_GUIDE } from "./server/prompts";
 import { ProjectStore } from "./server/store";
 import { createTools, ownedPathsOf } from "./server/tools";
@@ -33,7 +34,7 @@ export default function contribute(server: PluginServerContext) {
   const store = new ProjectStore(join(dataDirectory, "projects"));
   const guard = new WorkspaceGuard(join(dataDirectory, "checkpoints"));
   const catalog = new CategoryCatalog(paseoHome);
-  const gateway = new PaseoGateway(catalog, guard);
+  const gateway = new PaseoGateway(catalog, guard, new OrchestraLink(routeLinkPath(paseoHome)));
   const listeners = new Map<string, Set<(project: Project) => void>>();
 
   const engine = new StudioEngine({
@@ -108,6 +109,8 @@ export default function contribute(server: PluginServerContext) {
         });
       }
     }
+    // 플러그인을 다시 불러오기 전부터 기다리던 일도 다시 시작합니다.
+    engine.pump();
   };
   const sweepTimer = setInterval(() => {
     void sweep().catch((error) => console.error("[paseo-studio] 상태 확인 실패:", error));
