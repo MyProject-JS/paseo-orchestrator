@@ -63,6 +63,8 @@ interface DelegateDependencies {
   assign(input: RouteInput): Promise<{ error: string } | { result: ResolveRouteResult }>;
   /** 실행하지 않은 배정을 되돌리고, 이유가 있으면 그 모델의 실패로 기록합니다. */
   release(routeId: string, error?: string): void;
+  /** 작업자가 생긴 배정의 자리 보호를 끝냅니다. 이후에는 실행 중인 에이전트 목록으로 셉니다. */
+  confirm(routeId: string): void;
   /** 만들어졌는지 모르는 배정. 자리는 지키되, 다시 맡길 때 풀 수 있게 하고 작성자로는 보지 않습니다. */
   markUncertain(routeId: string): void;
 }
@@ -149,7 +151,7 @@ async function createWorker(
 export async function delegateTask(
   input: DelegateInput,
   context: Pick<AgentToolContext, "agent" | "paseo" | "signal">,
-  { assign, release, markUncertain }: DelegateDependencies,
+  { assign, release, confirm, markUncertain }: DelegateDependencies,
 ): Promise<AgentToolResult> {
   const { title, instructions: _instructions, ...routeInput } = input;
   const excludeCandidates = [...(input.excludeCandidates ?? [])];
@@ -180,6 +182,7 @@ export async function delegateTask(
     }
     try {
       const agentId = await createWorker(context, input, result);
+      confirm(result.routeId);
       const notes = [
         ...(result.fallbackReason ? [`폴백 사유: ${result.fallbackReason}`] : []),
         ...(result.callerAdvice ? [`위임 판단: ${result.callerAdvice}`] : []),

@@ -1757,6 +1757,8 @@ test("34. 답변 내용까지 읽어 오류·빈 응답·검증 실패를 완료
   const template = "검증: 통과 | 실패 | 미실시 — 근거";
   assert.equal(judge(say("검증: 실패 — 원인", `형식은 "${template}"입니다.\n${template}`)).verdict.kind, "unverified");
   assert.equal(judge(say(template)).verdict.unconfirmed, true);
+  assert.match(judge(say("검증: 통과 — 1차\n검증: 실패 — 최종 빌드 실패")).verdict.note, /실패 — 최종/);
+  assert.equal(judge(say("⚠ INTERNAL (code 500): 서버 오류가 발생했습니다."), "none").verdict.kind, "failed");
   for (const line of ["통과", "✅ 통과 (npm test)", "통과. 40개", "`통과` - 확인"]) {
     assert.match(judge(say(`검증: ${line}`)).verdict.note, /^검증 (✅ )?통과/, line);
   }
@@ -1862,6 +1864,7 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
   const agents = new Map([["main", { provider: "claude", model: "claude-opus-5-6", labels: {} }]]);
   const created = [];
   const sent = [];
+  const archived = [];
   let entries = [];
   let createError = (options) =>
     options.config.provider === "claude/claude-opus-5-6" ? new Error("Unknown model ID") : null;
@@ -1888,6 +1891,7 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
           if (lookupFails && id !== "main") throw new Error("connection lost");
           return agents.has(id) ? { agent: agents.get(id) } : null;
         },
+        archive: async () => archived.push(id),
         send: async (text, options) => sent.push({ id, text, options }),
         timeline: { refetch: async () => ({ entries }), append: async () => {} },
       }),
@@ -1948,7 +1952,7 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
 
     // 응답만 늦은 생성은 같은 작업을 다시 맡기지 않습니다.
     const before = created.length;
-    createError = () => new Error("socket hang up");
+    createError = () => new Error("request timed out (429 ms)");
     landsAnyway = true;
     assert.equal((await delegate()).isError, undefined);
     assert.equal(created.length, before + 1);
@@ -1966,6 +1970,11 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
     assert.match((await delegate({ category: "image-generate" }, author)).text, /gpu_busy/);
     const again = await delegate({ category: "image-generate", retryOf: /retryOf "(rt_\w+)"/.exec(unsure.text)[1] }, author);
     assert.equal(again.isError, undefined);
+    // 처음 요청이 뒤늦게 시작되면 중복 작업자를 보관합니다.
+    const late = { "orchestra.role": "worker", "orchestra.route": /retryOf "(rt_\w+)"/.exec(unsure.text)[1] };
+    agents.set("late", { provider: "claude", model: "claude-opus-5-6", labels: late });
+    await hooks.get("agent.create.after")({ agent: { id: "late", workspaceId: "wks_test" } }, { paseo });
+    assert.deepEqual(archived, ["late"]);
     await hooks.get("agent.create.after")({ agent: { id: again.structuredContent.agentId, workspaceId: "wks_test" } }, { paseo });
 
     // 데몬이 거부를 확정하면 오류 문구를 몰라도 다음 순위로 넘어갑니다.
@@ -1979,7 +1988,10 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
     assert.equal((await delegate({ category: "debug" })).structuredContent.providerModel, "codex/gpt-6.3-astra");
 
     // 모두 거부되면 이유를 모아 알립니다. 한 모델의 호출 제한은 같은 지갑의 다른 모델을 막지 않습니다.
-    createError = () => new Error("429 too many requests");
+    createError = (options) => {
+      options.onEvent({ phase: "failed" });
+      return new Error("429 too many requests");
+    };
     const refused = await delegate({ category: "git" });
     assert.equal(refused.isError, true);
     assert.equal(refused.text.match(/^- \S+: 429 too many requests$/gm).length, 3);
@@ -2032,6 +2044,9 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
     const generating = delegate({ category: "image-generate" });
     while (!finishCreate) await new Promise((resolve) => setTimeout(resolve, 5));
     const resolveTool = opened.tools.find((t) => t.name === "resolve_orchestrator_route");
+    // 생성이 오래 걸려도 예약은 그대로입니다.
+    const realNow = Date.now;
+    Date.now = () => realNow() + 10 * 60_000;
     const stolen = await resolveTool.execute(
       { category: "image-generate", taskSummary: "그림", excludeCandidates: ["x/y"] },
       { agent: main, paseo },
@@ -2043,6 +2058,7 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
       { agent: main, paseo },
     );
     assert.equal(stolenByRetry.structuredContent.code, "gpu_busy");
+    Date.now = realNow;
     finishCreate();
     assert.equal((await generating).isError, undefined);
 
@@ -2109,7 +2125,7 @@ test("38. 배정이 같은 모델만 되풀이해도 생성 시도를 멈춘다"
   const result = await delegateTask(
     { category: "coding", title: "x", instructions: "y" },
     { agent: { id: "main", cwd: "C:/work" }, paseo },
-    { assign: async () => ({ result: route("coding") }), release: (...args) => released.push(args) },
+    { assign: async () => ({ result: route("coding") }), release: (...args) => released.push(args), confirm: () => {}, markUncertain: () => {} },
   );
   assert.equal(result.isError, true);
   assert.equal(attempts, 1);

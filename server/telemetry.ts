@@ -32,7 +32,7 @@ const QUOTA_ERROR_COOLDOWN_MS = 10 * 60_000; // 10분
 const POOL_EXHAUSTED_PATTERN =
   /ai credits balance is too low|usage limit|quota exceeded|exceeded your (?:current )?quota|insufficient_quota/i;
 // 순간적인 호출 제한은 모델마다 따로 걸리므로 지갑 전체를 쉬게 하지 않습니다.
-const RATE_LIMIT_PATTERN = /rate limit|too many requests|resource_exhausted|\b429\b/i;
+const RATE_LIMIT_PATTERN = /rate limit|too many requests|resource_exhausted|\b429\b(?!\s*ms)/i;
 const MODEL_REFUSED_PATTERN =
   /unknown model|model\b[^\n]{0,80}\b(?:not (?:found|available|supported)|does not exist)|not_found \(code 404\)/i;
 
@@ -47,11 +47,9 @@ export function exhaustedPoolOf(
   return POOL_EXHAUSTED_PATTERN.test(message) && pool !== "other" && !ownLimit ? pool : null;
 }
 
-/** 다시 시도해도 이 모델로는 시작할 수 없다는 뜻이 분명한 오류인지 확인합니다. */
+/** 이 모델로는 시작할 수 없다는 뜻이 분명한 오류인지 확인합니다. */
 export const isModelRefusal = (message: string) =>
-  MODEL_REFUSED_PATTERN.test(message) ||
-  POOL_EXHAUSTED_PATTERN.test(message) ||
-  RATE_LIMIT_PATTERN.test(message);
+  MODEL_REFUSED_PATTERN.test(message) || POOL_EXHAUSTED_PATTERN.test(message);
 
 function inferPool(providerModel: string): ResolvedQuotaPool {
   const [provider = "", model = ""] = providerModel.split(/\/(.*)/);

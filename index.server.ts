@@ -293,12 +293,14 @@ export default function contribute(server: PluginServerContext) {
       expiresAt: number;
       /** 생성까지 맡은 쪽이 직접 푸는 예약. 같은 호출자의 재시도로 풀지 않습니다. */
       managed: boolean;
+      /** 생성 요청의 결과를 기다리는 동안에는 시간이 지나도 풀지 않습니다. */
+      creating: boolean;
       /** 예약으로 만든 에이전트. 그 전에 읽기 시작한 목록에는 아직 없을 수 있습니다. */
       created?: { agentId: string; at: number };
     }
   >();
   const healthTracker = new WorkerHealthTracker();
-  // 작업자를 조회하지 못해도 결과를 알릴 곳과 관리 주체를 알 수 있도록 세션을 열 때 보관합니다(최대 300건).
+  // 작업자를 조회하지 못해도 결과를 알릴 곳과 관리 주체를 알 수 있도록 세션을 열 때 보관하고, 닫을 때 지웁니다.
   const workerLabels = new Map<string, Readonly<Record<string, string>>>();
   // 세션을 열 때 MCP 연결을 지원하지 않는다고 확인된 프로바이더
   const toolUnsupportedProviders = new Set<string>();
@@ -318,6 +320,8 @@ export default function contribute(server: PluginServerContext) {
       authorModels?: string[];
       /** 작업자가 만들어졌는지 확인하지 못한 배정 */
       uncertain?: boolean;
+      /** 확인하지 못한 채 다른 모델에 다시 맡긴 배정 */
+      replaced?: boolean;
     }
   >();
 
@@ -372,7 +376,7 @@ export default function contribute(server: PluginServerContext) {
   // 만료된 예약을 정리하는 내부 도우미
   const pruneExpiredReservations = (nowMs: number) => {
     for (const [routeId, item] of pendingReservations.entries()) {
-      if (item.expiresAt <= nowMs) {
+      if (!item.creating && item.expiresAt <= nowMs) {
         pendingReservations.delete(routeId);
       }
     }
@@ -556,7 +560,7 @@ export default function contribute(server: PluginServerContext) {
   const assignRoute = async (
     input: RouteInput,
     { agent, paseo }: RouteCaller,
-    { releaseOwn = true } = {},
+    { releaseOwn = true, creating = false } = {},
   ): Promise<{ error: string } | { result: ResolveRouteResult }> => {
     const currentSettings = await settings.read();
     if (currentSettings.status !== "ready") {
@@ -642,6 +646,9 @@ export default function contribute(server: PluginServerContext) {
 
     if (input.retryOf && !pendingReservations.get(input.retryOf)?.managed) {
       pendingReservations.delete(input.retryOf);
+    }
+    if (previousRoute?.uncertain) {
+      previousRoute.replaced = true;
     }
     const isRetryCall =
       releaseOwn &&
@@ -755,6 +762,7 @@ export default function contribute(server: PluginServerContext) {
       requiresLocalGpu: result.category.requiresLocalGpu,
       expiresAt: nowMs + RESERVATION_TTL_MS,
       managed: !releaseOwn,
+      creating,
     });
 
     // 부모 타임라인 배지 보강용 최근 배정 기록(최대 200건 유지)
@@ -791,6 +799,16 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
+  /** 생성 결과가 나온 예약을 일반 예약으로 되돌리고, 목록에 나타날 때까지의 시간을 새로 줍니다. */
+  const settleReservation = (routeId: string) => {
+    const reservation = pendingReservations.get(routeId);
+    if (reservation) {
+      reservation.managed = false;
+      reservation.creating = false;
+      reservation.expiresAt = Date.now() + RESERVATION_TTL_MS;
+    }
+  };
+
   const delegateTool = defineAgentTool({
     name: "delegate_task",
     title: "작업 맡기기",
@@ -799,12 +817,12 @@ export default function contribute(server: PluginServerContext) {
     input: delegateInputSchema,
     execute: (input, context) =>
       delegateTask(input, context, {
-        assign: (routeInput) => assignRoute(routeInput, context, { releaseOwn: false }),
+        assign: (routeInput) => assignRoute(routeInput, context, { releaseOwn: false, creating: true }),
         release: releaseRoute,
+        confirm: settleReservation,
         markUncertain: (routeId) => {
-          const reservation = pendingReservations.get(routeId);
+          settleReservation(routeId);
           const route = recentRoutes.get(routeId);
-          if (reservation) reservation.managed = false;
           if (route) route.uncertain = true;
         },
       }),
@@ -982,10 +1000,6 @@ export default function contribute(server: PluginServerContext) {
       const isWorkerLabel = request.labels["orchestra.role"] === "worker";
       if (isWorkerLabel) {
         knownWorkerIds.add(request.agentId);
-        const oldest = workerLabels.keys().next().value;
-        if (oldest && workerLabels.size >= 300 && !workerLabels.has(request.agentId)) {
-          workerLabels.delete(oldest);
-        }
         workerLabels.set(request.agentId, request.labels);
       }
 
@@ -1099,9 +1113,14 @@ export default function contribute(server: PluginServerContext) {
       const reservation = routeId ? pendingReservations.get(routeId) : undefined;
       if (reservation) {
         reservation.created = { agentId: agent.id, at: Date.now() };
-        reservation.managed = false;
       }
       const createdRoute = routeId ? recentRoutes.get(routeId) : undefined;
+      if (createdRoute?.replaced) {
+        // 이미 다른 모델에 다시 맡긴 작업이 뒤늦게 시작된 경우입니다.
+        console.warn(`[paseo-orchestrator] 뒤늦게 만들어진 중복 작업자를 보관합니다: ${agent.id}`);
+        await paseo.agents.ref(agent.id).archive();
+        return;
+      }
       if (createdRoute) {
         createdRoute.uncertain = false;
       }
@@ -1290,6 +1309,10 @@ export default function contribute(server: PluginServerContext) {
         }),
       );
     }
+  });
+
+  server.addHook("agent.close.after", async ({ agent }) => {
+    workerLabels.delete(agent.id);
   });
 
   // 무인 모드에서도 질문이나 승인 요청이 나오면 작업자가 멈추므로 메인 대화에 알립니다.

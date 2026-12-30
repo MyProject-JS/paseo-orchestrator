@@ -36,7 +36,11 @@ const ERROR_ANSWER_PATTERNS = [
 
 /** 프로바이더가 오류를 답변으로 내보내고 턴을 정상 종료하는 경우를 찾습니다. */
 function isErrorAnswer(answer: string): boolean {
-  const firstLine = answer.split("\n", 1)[0]!.replace(/^[⚠\uFE0F\s]+/, "").trim();
+  const [first = ""] = answer.split("\n", 1);
+  const firstLine = first.replace(/^[⚠\uFE0F\s]+/, "").trim();
+  if (first.trimStart().startsWith("⚠") && /^[A-Z][A-Z_]{3,} \(code \d{3}\)(?:$|:)/.test(firstLine)) {
+    return true;
+  }
   return ERROR_ANSWER_PATTERNS.some((pattern) => pattern.test(firstLine));
 }
 
@@ -45,11 +49,12 @@ const VERIFICATION_LINE_PATTERN = /^[\s>*#\-`]*검증[\s*]*[:：][\s*]*(\S.*)$/g
 const VERIFICATION_STATUS_PATTERN = /^[^\p{L}\p{N}]*(통과|실패|미실시)(?!\s*[\p{L}\p{N}])/u;
 const VERIFICATION_TEMPLATE_PATTERN = /통과\s*\|\s*실패\s*\|\s*미실시/;
 
-/** 답변의 첫 검증 줄을 찾습니다. 형식 안내문을 그대로 옮긴 줄은 건너뜁니다. */
+/** 답변의 판정이 되는 검증 줄을 찾습니다. 여러 줄이면 실패를 앞세우고, 형식 안내문을 옮긴 줄은 건너뜁니다. */
 function findVerificationLine(answer: string): string | undefined {
-  return [...answer.matchAll(VERIFICATION_LINE_PATTERN)]
+  const lines = [...answer.matchAll(VERIFICATION_LINE_PATTERN)]
     .map(([, line = ""]) => line.replace(/[*`]/g, "").trim().slice(0, 300))
-    .find((line) => !VERIFICATION_TEMPLATE_PATTERN.test(line));
+    .filter((line) => !VERIFICATION_TEMPLATE_PATTERN.test(line));
+  return lines.find((line) => VERIFICATION_STATUS_PATTERN.exec(line)?.[1] === "실패") ?? lines[0];
 }
 
 /**
