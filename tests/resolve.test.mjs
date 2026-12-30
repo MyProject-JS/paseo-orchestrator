@@ -1520,8 +1520,8 @@ test("31. 연속 실패한 모델은 쉬게 하되, 한도가 없는 모델로 �
   const neon = "antigravity/gemini-4-neon";
   const crash = { kind: "failed", error: { message: "executor crash" } };
   const tracker = new WorkerHealthTracker();
-  tracker.registerWorker("w1", neon);
   tracker.startTurn("w1", t0);
+  tracker.registerWorker("w1", neon);
   tracker.recordTurnOutcome("w1", crash, t0 + 1000);
   tracker.recordTurnOutcome("w1", { kind: "canceled" }, t0 + 1500);
   tracker.recordTurnOutcome("w1", crash, t0 + 2000);
@@ -1553,6 +1553,16 @@ test("31. 연속 실패한 모델은 쉬게 하되, 한도가 없는 모델로 �
     nowMs,
   });
   assert.equal(drained.rank, 2);
+
+  // 이미 탈락 사유가 기록된 같은 회사 후보를 두 번 적지 않습니다.
+  const review = route("code-review", {
+    authorModels: [neon],
+    unhealthyModels: { "claude/claude-opus-5-6": rest },
+    failedQuotaPools: ["gemini", "antigravity-3p"],
+    nowMs,
+  });
+  assert.equal(review.createAgentArgs.provider, "claude/claude-opus-5-6");
+  assert.deepEqual(review.skipped.map((entry) => entry.rank).sort(), [1, 3]);
 
   tracker.recordTurnOutcome("w1", { kind: "completed" }, nowMs);
   assert.deepEqual(tracker.getUnhealthyModels(nowMs), {});

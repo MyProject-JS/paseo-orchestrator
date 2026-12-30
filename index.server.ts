@@ -1130,8 +1130,8 @@ export default function contribute(server: PluginServerContext) {
       }
 
       const routeInfo = routeId ? recentRoutes.get(routeId) : undefined;
-      const actualProviderModel = snapshot?.model
-        ? `${snapshot.provider}/${snapshot.model}`
+      const actualProviderModel = snapshot && snapshotModel
+        ? `${snapshot.provider}/${snapshotModel}`
         : agent.provider;
       const recommendedModel = routeInfo?.providerModel;
       const parsedRank = Number.parseInt(labels["orchestra.rank"] ?? "", 10);
@@ -1174,7 +1174,9 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.addHook("agent.turn.before", async ({ agent }) => {
-    healthTracker.startTurn(agent.id);
+    if (knownWorkerIds.has(agent.id)) {
+      healthTracker.startTurn(agent.id);
+    }
   });
 
   server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {

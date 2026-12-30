@@ -427,7 +427,9 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
 
   const succeed = (picked: Picked, fallbackReason?: string, warnings: string[] = []) => {
     const passedOver = [
-      ...sameVendorSkips(picked),
+      ...sameVendorSkips(picked).filter(
+        (item) => !skipped.some((entry) => entry.rank === item.rank),
+      ),
       ...skipped.filter((entry) => entry.rank !== picked.rank),
     ];
     return buildSuccessResult({

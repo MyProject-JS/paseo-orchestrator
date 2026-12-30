@@ -22,11 +22,6 @@ interface InternalStats {
   cooldownUntilMs: number | null;
 }
 
-interface TrackedWorker {
-  providerModel: string;
-  startedAtMs: number | null;
-}
-
 const DEFAULT_FAILURE_THRESHOLD = 3;
 const DEFAULT_COOLDOWN_MS = 30 * 60_000; // 30분
 const QUOTA_ERROR_COOLDOWN_MS = 10 * 60_000; // 10분
@@ -35,7 +30,9 @@ const QUOTA_ERROR_PATTERN =
   /ai credits balance is too low|usage limit|rate limit|quota exceeded|insufficient_quota|too many requests|\b429\b/i;
 
 export class WorkerHealthTracker {
-  private readonly workers = new Map<string, TrackedWorker>();
+  private readonly workers = new Map<string, string>();
+  // 모델 확인이 첫 턴보다 늦을 수 있어 시작 시각은 따로 보관합니다.
+  private readonly turnStarts = new Map<string, number>();
   private readonly stats = new Map<string, InternalStats>();
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
@@ -56,20 +53,15 @@ export class WorkerHealthTracker {
       const oldest = this.workers.keys().next().value;
       if (oldest) {
         this.workers.delete(oldest);
+        this.turnStarts.delete(oldest);
       }
     }
-    this.workers.set(agentId, {
-      providerModel,
-      startedAtMs: this.workers.get(agentId)?.startedAtMs ?? null,
-    });
+    this.workers.set(agentId, providerModel);
   }
 
   /** 대기 시간이 소요 시간에 섞이지 않도록 턴이 시작될 때마다 시각을 새로 잡습니다. */
   startTurn(agentId: string, nowMs = Date.now()): void {
-    const tracked = this.workers.get(agentId);
-    if (tracked) {
-      tracked.startedAtMs = nowMs;
-    }
+    this.turnStarts.set(agentId, nowMs);
   }
 
   /** agent.turn.after 이벤트를 반영해 성공/실패 및 서킷 브레이커 상태를 갱신합니다. */
@@ -81,21 +73,17 @@ export class WorkerHealthTracker {
       | { kind: "canceled"; reason?: string },
     nowMs = Date.now(),
   ): void {
-    const tracked = this.workers.get(agentId);
-    const providerModel = tracked?.providerModel;
-    if (!providerModel) {
-      return;
-    }
-
-    if (outcome.kind === "canceled") {
+    const startedAtMs = this.turnStarts.get(agentId);
+    this.turnStarts.delete(agentId);
+    const providerModel = this.workers.get(agentId);
+    if (!providerModel || outcome.kind === "canceled") {
       return;
     }
 
     const entry = this.getOrCreate(providerModel);
-    if (tracked && tracked.startedAtMs !== null) {
-      entry.totalDurationMs += Math.max(0, nowMs - tracked.startedAtMs);
+    if (startedAtMs !== undefined) {
+      entry.totalDurationMs += Math.max(0, nowMs - startedAtMs);
       entry.durationSamples += 1;
-      tracked.startedAtMs = null;
     }
     entry.lastStatusAtMs = nowMs;
 
@@ -193,6 +181,7 @@ export class WorkerHealthTracker {
 
   clearAll(): void {
     this.workers.clear();
+    this.turnStarts.clear();
     this.stats.clear();
   }
 
