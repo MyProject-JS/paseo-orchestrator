@@ -41,7 +41,7 @@ export class ClarifyController {
 
   constructor(private readonly client: PluginClientContext) {
     this.flow = new SendFlow({
-      clarify: (text, signal) => this.clarify(text, signal),
+      clarify: (id, text, signal) => this.clarify(id, text, signal),
       notify: (message) => this.toast?.show(message, { variant: "warning", durationMs: NOTICE_MS }),
       settle: () => new Promise((resolve) => setTimeout(resolve, SETTLE_MS)),
     });
@@ -82,10 +82,12 @@ export class ClarifyController {
     this.client.openSettings("main");
   }
 
-  private clarify(text: string, signal: AbortSignal): Promise<ClarifyResult> {
+  private clarify(id: string, text: string, signal: AbortSignal): Promise<ClarifyResult> {
+    // 새 대화의 입력창에는 아직 에이전트가 없습니다.
+    const agentId = this.composer(id) ? id : undefined;
     return new Promise((resolve, reject) => {
       const onClosed = ({ error }: { error?: Error }) => reject(error ?? new Error("Paseo 서버와 연결이 끊겼습니다."));
-      this.client.subscribe(clarifySubscription, { text }, resolve, { signal, onClosed }).ready.catch(reject);
+      this.client.subscribe(clarifySubscription, { text, agentId }, resolve, { signal, onClosed }).ready.catch(reject);
     });
   }
 

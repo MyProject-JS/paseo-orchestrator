@@ -1,6 +1,6 @@
 import type { EngineConfig } from "../shared/clarify";
 import { EngineError, PAUSE_LONG_MS, PAUSE_SHORT_MS, type Engine } from "./engine";
-import { EXAMPLES, wrapDraft, wrapFixed, type ClarifyPrompt } from "./prompt";
+import type { Prompt } from "./prompt";
 
 const TOKENS_PER_CHARACTER = 2;
 const BASE_OUTPUT_TOKENS = 200;
@@ -40,7 +40,7 @@ export class HttpEngine implements Engine {
     return this.accessProblem() ?? (this.config.model ? null : "모델 이름이 비어 있습니다.");
   }
 
-  async run(prompt: ClarifyPrompt, signal: AbortSignal): Promise<string> {
+  async run(prompt: Prompt, signal: AbortSignal): Promise<string> {
     const response = await this.request("/chat/completions", signal, this.body(prompt));
     if (!response.ok) {
       throw await toEngineError(response);
@@ -74,19 +74,19 @@ export class HttpEngine implements Engine {
     return needsKey && !this.key ? "API 키가 없습니다." : null;
   }
 
-  private body({ system, text }: ClarifyPrompt) {
+  private body({ system, examples, input, answerLength }: Prompt) {
     const { model, extraBody, reasoningTokens } = this.config;
     return {
       model,
       messages: [
         { role: "system", content: system },
-        ...EXAMPLES.flatMap(({ draft, fixed }) => [
-          { role: "user", content: wrapDraft(draft) },
-          { role: "assistant", content: wrapFixed(fixed) },
+        ...examples.flatMap((example) => [
+          { role: "user", content: example.input },
+          { role: "assistant", content: example.output },
         ]),
-        { role: "user", content: wrapDraft(text) },
+        { role: "user", content: input },
       ],
-      max_completion_tokens: BASE_OUTPUT_TOKENS + reasoningTokens + text.length * TOKENS_PER_CHARACTER,
+      max_completion_tokens: BASE_OUTPUT_TOKENS + reasoningTokens + answerLength * TOKENS_PER_CHARACTER,
       ...extraBody,
     };
   }

@@ -31,8 +31,8 @@ export interface FlowOptions {
 }
 
 export interface FlowDeps {
-  /** signal이 중단되면 서버도 고치기를 멈춥니다. */
-  clarify(text: string, signal: AbortSignal): Promise<ClarifyResult>;
+  /** signal이 중단되면 서버도 정리를 멈춥니다. */
+  clarify(id: string, text: string, signal: AbortSignal): Promise<ClarifyResult>;
   notify(message: string): void;
   /** 방금 누른 키 앞의 글자가 입력창에 모두 반영될 때까지 기다립니다. */
   settle(): Promise<void>;
@@ -48,7 +48,7 @@ class Job {
   taken: SendText | null = null;
   /** 꺼낸 글보다 먼저 나가야 하는 글 */
   before: Promise<void> | undefined;
-  /** 중단하면 고치기를 그만두고 원문을 씁니다. */
+  /** 중단하면 정리를 그만두고 원문을 씁니다. */
   readonly fixing = new AbortController();
   finish!: () => void;
   readonly finished = new Promise<void>((resolve) => {
@@ -80,12 +80,12 @@ function rejectAfter(ms: number): Promise<never> {
 
 /** 보내기 키를 누른 순간부터 글이 나갈 때까지의 흐름입니다. 화면이나 React에 기대지 않습니다. */
 export class SendFlow {
-  /** 입력창마다 지금 고치고 있는 글 */
+  /** 입력창마다 지금 정리하고 있는 글 */
   private readonly jobs = new Map<string, Job>();
   /** 입력창에서 꺼냈지만 아직 나가지 않은 글이 모두 나갈 때 */
   private readonly leaving = new Map<string, Promise<void>>();
   private readonly previews = new Set<string>();
-  /** 고쳐서 만든 글과 그 원문 */
+  /** 정리한 글과 그 원문 */
   private readonly produced = new Map<string, string>();
   private readonly lastRuns = new Map<string, LastRun>();
   private readonly listeners = new Set<() => void>();
@@ -126,7 +126,7 @@ export class SendFlow {
     return !this.produced.has(text) && shouldClarify(stripOriginal(text), maxLength);
   }
 
-  /** 글을 고친 뒤 보냅니다. 기다리는 중에 다시 부르면 원문을 바로 보냅니다. */
+  /** 글을 정리한 뒤 보냅니다. 기다리는 중에 다시 부르면 원문을 바로 보냅니다. */
   async send(id: string, draft: Draft, delivery: Delivery, options: FlowOptions): Promise<void> {
     const waiting = this.jobs.get(id);
     if (waiting && waiting.text === draft.read() && !delivery.isComposing()) {
@@ -155,7 +155,7 @@ export class SendFlow {
     }
   }
 
-  /** 고치는 중에 다음 글을 치기 시작하면, 보낼 글을 꺼내 입력창을 비웁니다. */
+  /** 정리하는 중에 다음 글을 치기 시작하면, 보낼 글을 꺼내 입력창을 비웁니다. */
   typeAhead(id: string) {
     const job = this.jobs.get(id);
     if (!job || job.text !== job.draft.read()) return;
@@ -172,14 +172,14 @@ export class SendFlow {
       this.leaving.set(id, left);
       job.draft.write("");
     } else {
-      // 꺼내서 보낼 수 없는 글은 고치기를 그만두고 원문을 바로 보냅니다.
+      // 꺼내서 보낼 수 없는 글은 정리를 그만두고 원문을 바로 보냅니다.
       job.cancel();
       job.delivery.pressSend();
     }
     this.emit();
   }
 
-  /** 보내지 않고 입력창의 글만 고칩니다. 이미 고친 글이면 원문으로 되돌립니다. */
+  /** 보내지 않고 입력창의 글만 정리합니다. 이미 정리한 글이면 원문으로 되돌립니다. */
   async preview(id: string, draft: Draft, options: FlowOptions): Promise<void> {
     const text = draft.read();
     const original = this.originalOf(text);
@@ -189,7 +189,7 @@ export class SendFlow {
     }
     if (this.isWorking(id)) return;
     if (!this.needsFix(text, options)) {
-      this.deps.notify("고칠 글이 없습니다. 아주 짧거나 정한 길이보다 긴 글, /로 시작하는 명령은 그대로 둡니다.");
+      this.deps.notify("정리할 글이 없습니다. 아주 짧거나 정한 길이보다 긴 글, /로 시작하는 명령은 그대로 둡니다.");
       return;
     }
     this.previews.add(id);
@@ -203,7 +203,7 @@ export class SendFlow {
     }
   }
 
-  /** 보낼 글을 만듭니다. 고칠 필요가 없거나 고치지 못했으면 받은 글 그대로입니다. */
+  /** 보낼 글을 만듭니다. 정리할 필요가 없거나 정리하지 못했으면 받은 글 그대로입니다. */
   private async messageFor(
     id: string,
     text: string,
@@ -212,7 +212,7 @@ export class SendFlow {
   ): Promise<string> {
     if (!this.needsFix(text, options)) return text;
     const source = stripOriginal(text);
-    const result = await this.clarify(source, options, fixing);
+    const result = await this.clarify(id, source, options, fixing);
     if (!result) return text;
     this.lastRuns.set(id, { source, result });
     if (result.status === "failed") {
@@ -224,6 +224,7 @@ export class SendFlow {
 
   /** 중단되면 null을 돌려줍니다. */
   private async clarify(
+    id: string,
     source: string,
     { timeoutSeconds }: FlowOptions,
     fixing: AbortController,
@@ -234,7 +235,7 @@ export class SendFlow {
     });
     try {
       return await Promise.race([
-        this.deps.clarify(source, fixing.signal),
+        this.deps.clarify(id, source, fixing.signal),
         stopped,
         rejectAfter(timeoutSeconds * 1000 + RESPONSE_MARGIN_MS),
       ]);
@@ -296,7 +297,7 @@ export class SendFlow {
     const now = Date.now();
     if (reason === this.lastNotice.reason && now - this.lastNotice.at < REPEAT_NOTICE_MS) return;
     this.lastNotice = { reason, at: now };
-    this.deps.notify(`글을 고치지 못해 원문을 그대로 씁니다. ${reason}`);
+    this.deps.notify(`글을 정리하지 못해 원문을 그대로 씁니다. ${reason}`);
   }
 
   private emit() {

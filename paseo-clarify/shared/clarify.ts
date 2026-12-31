@@ -4,6 +4,11 @@ import { ENGINE_PRESETS, engineIdSchema, modelKey, modelRefSchema, presetModel, 
 
 export const MAX_RANKS = 3;
 
+/** organize는 하려는 말이 바로 보이게 정리하고, fix는 오타와 문장만 바로잡습니다. */
+const rewriteStyleSchema = z.enum(["organize", "fix"]);
+export const REWRITE_STYLES = rewriteStyleSchema.options;
+export type RewriteStyle = z.infer<typeof rewriteStyleSchema>;
+
 export const clarifySettings = defineSettings({
   id: "main",
   scope: "host",
@@ -17,7 +22,11 @@ export const clarifySettings = defineSettings({
       .default([presetModel("krafton"), presetModel("claude")]),
     /** 서비스마다 바꾼 주소. 비어 있으면 기본 주소를 씁니다. */
     addresses: z.partialRecord(engineIdSchema, z.string()).default({}),
-    attachOriginal: z.boolean().default(true),
+    style: rewriteStyleSchema.default("organize"),
+    /** ‘2번’처럼 앞 대화를 가리키는 말이 있으면, 최근 대화를 모델에 보내 무엇인지 찾습니다. */
+    readsTalk: z.boolean().default(true),
+    /** 정리한 글 아래에 원문을 붙입니다. */
+    attachOriginal: z.boolean().default(false),
     /** Paseo의 보내기 키 설정과 같아야 합니다. */
     sendKey: z.enum(["enter", "mod-enter"]).default("enter"),
     maxLength: z.number().int().positive().default(1000),
@@ -38,6 +47,11 @@ export function engineConfig({ addresses }: ClarifySettings, { engine, model }: 
 }
 export type EngineConfig = ReturnType<typeof engineConfig>;
 
+/** 앞 대화를 가리키는 말의 이름을 찾는지 */
+export function findsNames({ style, readsTalk }: ClarifySettings): boolean {
+  return style === "organize" && readsTalk;
+}
+
 /** 같은 모델을 두 번 고르면 앞의 것만 씁니다. */
 export function rankedModels({ ranks }: ClarifySettings): ModelRef[] {
   return [...new Map(ranks.map((ref) => [modelKey(ref), ref])).values()];
@@ -57,10 +71,14 @@ const clarifyResultSchema = z.discriminatedUnion("status", [
 ]);
 export type ClarifyResult = z.infer<typeof clarifyResultSchema>;
 
-/** 결과를 한 번 보내고 끝납니다. 그 전에 구독을 그만두면 고치기도 멈춥니다. */
+/** 결과를 한 번 보내고 끝납니다. 그 전에 구독을 그만두면 정리도 멈춥니다. */
 export const clarifySubscription = defineSubscription({
   name: "clarify",
-  input: z.object({ text: z.string().min(1) }),
+  input: z.object({
+    text: z.string().min(1),
+    /** 글을 받을 에이전트. 아직 없으면 비워 둡니다. */
+    agentId: z.string().optional(),
+  }),
   event: clarifyResultSchema,
 });
 

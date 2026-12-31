@@ -1,7 +1,7 @@
 {
   "id": "paseo-clarify",
   "name": "Clarify",
-  "description": "보내기 전에 작은 모델이 오타와 문장을 고쳐, 에이전트가 말뜻을 바로 알아듣게 합니다.",
+  "description": "급하게 친 글을 보내기 전에 작은 모델이 하려는 말이 또렷하게 정리합니다.",
   "media": [],
   "requirements": {
     "paseo": ">=0.22.4"

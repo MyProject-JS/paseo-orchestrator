@@ -1,18 +1,32 @@
-import { rankedModels, type ClarifyResult, type ClarifySettings } from "../shared/clarify";
+import { setTimeout as delay } from "node:timers/promises";
+import { findsNames, rankedModels, type ClarifyResult, type ClarifySettings } from "../shared/clarify";
 import { modelKey, modelLabel, type EngineId, type ModelRef } from "../shared/engines";
 import { hasWords } from "../shared/message";
 import { EngineError, PAUSE_SHORT_MS, type Engine } from "./engine";
 import { findDefect } from "./guard";
 import { mask, proseOf, type Masked } from "./mask";
-import { buildSystem, readFixed } from "./prompt";
 import { firstSuccess } from "./race";
+import { addNames, readNames, referencePrompt, referringWords } from "./references";
+import { readRewritten, rewritePrompt } from "./rewrite";
+import type { Talk } from "./talk";
 
 const HEDGE_MS = 1_500;
 /** 글이 길면 답도 길어지므로 글자마다 더 기다립니다. */
 const EXTRA_MS_PER_CHARACTER = 5;
+/** 글을 다 정리한 뒤, 가리키는 말의 이름을 더 기다리는 시간 */
+const NAMES_GRACE_MS = 1_000;
 const TEST_LIMIT_MS = 20_000;
 const TEST_SENTENCE = "이거 왜 안돼지 설정 화면좀 다시 확인해바";
 const LATE = "응답이 늦어 잠시 쉬고 있습니다.";
+const NO_TALK: Talk = { text: "", reveal: () => null };
+const NO_NAMES: ReadonlyMap<string, string> = new Map();
+
+/** 글과, 그 글에서 앞 대화를 가리키는 말 */
+interface Request {
+  masked: Masked;
+  words: readonly string[];
+  talk: Promise<Talk>;
+}
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -31,7 +45,8 @@ export class Clarifier {
     private readonly settings: () => ClarifySettings,
   ) {}
 
-  async clarify(source: string, signal: AbortSignal): Promise<ClarifyResult> {
+  /** @param readTalk 글을 받을 에이전트와 나눈 대화를 읽습니다. 에이전트가 아직 없으면 null입니다. */
+  async clarify(source: string, readTalk: (() => Promise<Talk>) | null, signal: AbortSignal): Promise<ClarifyResult> {
     const startedAt = Date.now();
     const masked = mask(source);
     if (!hasWords(proseOf(masked.text))) {
@@ -48,12 +63,15 @@ export class Clarifier {
     if (usable.length === 0) {
       return { status: "failed", reason: describeUpTo(ranked.length).join(" ") || "쓸 모델을 정하지 않았습니다." };
     }
+    const words = readTalk && findsNames(this.settings()) ? referringWords(masked.text) : [];
+    const talk = readTalk && words.length > 0 ? readTalk().catch(() => NO_TALK) : Promise.resolve(NO_TALK);
+    const request: Request = { masked, words, talk };
     const extraMs = source.length * EXTRA_MS_PER_CHARACTER;
     try {
       const winner = await firstSuccess(
         usable.map(({ ref, rank }) => async (runSignal) => {
           try {
-            return { ref, rank, text: await this.attempt(ref, masked, runSignal) };
+            return { ref, rank, text: await this.attempt(ref, request, runSignal) };
           } catch (error) {
             reasons[rank] = messageOf(error);
             throw error;
@@ -89,8 +107,9 @@ export class Clarifier {
       return { ok: false, message: problem };
     }
     const startedAt = Date.now();
+    const request: Request = { masked: mask(TEST_SENTENCE), words: [], talk: Promise.resolve(NO_TALK) };
     try {
-      const fixed = await firstSuccess([(signal) => this.attempt(ref, mask(TEST_SENTENCE), signal)], {
+      const fixed = await firstSuccess([(signal) => this.attempt(ref, request, signal)], {
         hedgeMs: TEST_LIMIT_MS,
         timeoutMs: TEST_LIMIT_MS,
       });
@@ -104,7 +123,10 @@ export class Clarifier {
 
   async warmUp(): Promise<void> {
     const first = rankedModels(this.settings()).find((ref) => this.problem(ref) === null);
-    if (first) await this.engineOf(first).warmUp?.(this.system());
+    if (!first) return;
+    const engine = this.engineOf(first);
+    const prompts = [this.rewritePrompt(""), ...(findsNames(this.settings()) ? [referencePrompt(NO_TALK, "", [])] : [])];
+    await Promise.all(prompts.map((prompt) => engine.warmUp?.(prompt)));
   }
 
   /** 지금 쓸 수 없는 이유. 쓸 수 있으면 null입니다. */
@@ -120,31 +142,52 @@ export class Clarifier {
     }
   }
 
-  private system(): string {
-    return buildSystem(this.settings().glossary);
+  private rewritePrompt(text: string) {
+    const { style, glossary } = this.settings();
+    return rewritePrompt(style, glossary, text);
   }
 
   private pause(ref: ModelRef, reason: string, forMs: number) {
     this.pauses.set(modelKey(ref), { reason, until: Date.now() + forMs });
   }
 
-  private async attempt(ref: ModelRef, masked: Masked, signal: AbortSignal): Promise<string> {
+  /** 글을 정리하면서, 가리키는 말이 있으면 앞 대화에서 그 이름도 함께 찾습니다. */
+  private async attempt(ref: ModelRef, request: Request, signal: AbortSignal): Promise<string> {
+    const { masked } = request;
+    const engine = this.engineOf(ref);
     try {
-      const output = readFixed(await this.engineOf(ref).run({ system: this.system(), text: masked.text }, signal));
+      const names = this.namesFor(engine, request, signal);
+      const output = readRewritten(await engine.run(this.rewritePrompt(masked.text), signal));
       const restored = output === null ? null : masked.restore(output);
       if (output === null || restored === null) {
-        throw new EngineError("고친 글의 형식이 올바르지 않습니다.");
+        throw new EngineError("답의 형식이 올바르지 않습니다.");
       }
       const defect = findDefect(proseOf(masked.text), proseOf(output));
       if (defect) {
-        throw new EngineError(`고친 글을 쓰지 않았습니다. ${defect}`);
+        throw new EngineError(`정리한 글을 쓰지 않았습니다. ${defect}`);
       }
-      return restored;
+      return addNames(restored, await Promise.race([names, delay(NAMES_GRACE_MS, NO_NAMES, { ref: false })]));
     } catch (error) {
       if (error instanceof EngineError && error.pauseMs > 0) {
         this.pause(ref, error.message, error.pauseMs);
       }
       throw error;
+    }
+  }
+
+  /** 이름이 없어도 글은 보낼 수 있으므로, 찾지 못한 것을 실패로 보지 않습니다. */
+  private async namesFor(
+    engine: Engine,
+    { masked, words, talk }: Request,
+    signal: AbortSignal,
+  ): Promise<ReadonlyMap<string, string>> {
+    try {
+      const known = await talk;
+      if (!known.text) return NO_NAMES;
+      const prompt = referencePrompt(known, proseOf(masked.text), words);
+      return readNames(await engine.run(prompt, signal), words, known);
+    } catch {
+      return NO_NAMES;
     }
   }
 }

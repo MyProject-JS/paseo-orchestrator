@@ -10,7 +10,7 @@ import type { ClarifyController } from "./controller";
 import { useSettingsEditor } from "./use-settings-editor";
 import { hasKeyboard } from "./web";
 
-export const TITLE = "오타 정리";
+export const TITLE = "글 정리";
 export const ICON = "SpellCheck";
 
 /** SettingsSwitch가 스스로 두는 좌우 여백 */
@@ -42,7 +42,7 @@ type Styles = ReturnType<typeof createStyles>;
 
 function LastResult({ styles, source, result }: { styles: Styles; source: string; result: ClarifyResult }) {
   if (result.status === "failed") {
-    return <Text style={styles.warning}>고치지 못해 원문을 그대로 썼습니다. {result.reason}</Text>;
+    return <Text style={styles.warning}>정리하지 못해 원문을 그대로 썼습니다. {result.reason}</Text>;
   }
   const { text, model, elapsedMs, skipped } = result;
   return (
@@ -75,7 +75,7 @@ function createPopover(controller: ClarifyController) {
       <ScrollView contentContainerStyle={styles.body}>
         {settings.status === "ready" ? (
           <SettingsSwitch
-            label="보내기 전에 고치기"
+            label="보내기 전에 정리하기"
             hint="Alt를 누른 채 보내거나 보내기 단추를 누르면 원문을 그대로 보냅니다. 기다리는 중에 한 번 더 보내기를 눌러도 원문이 바로 나갑니다."
             value={settings.values.enabled}
             onValueChange={(enabled) => update({ enabled })}
@@ -83,16 +83,16 @@ function createPopover(controller: ClarifyController) {
         ) : null}
         {lastRun ? (
           <View style={styles.section}>
-            <Text style={styles.muted}>마지막으로 고친 글</Text>
+            <Text style={styles.muted}>마지막으로 정리한 글</Text>
             <LastResult styles={styles} {...lastRun} />
           </View>
         ) : null}
         <View style={styles.buttons}>
           <Pressable accessibilityRole="button" style={styles.button} onPress={act(() => void controller.preview(agentId))}>
-            <Text style={styles.text}>보내지 않고 고치기</Text>
+            <Text style={styles.text}>보내지 않고 정리하기</Text>
           </Pressable>
           <Pressable accessibilityRole="button" style={styles.button} onPress={act(() => controller.openSettings())}>
-            <Text style={styles.text}>모델과 키 설정</Text>
+            <Text style={styles.text}>설정 열기</Text>
           </Pressable>
         </View>
       </ScrollView>
@@ -100,7 +100,7 @@ function createPopover(controller: ClarifyController) {
   };
 }
 
-/** 대화 입력창 위의 버튼. 자판이 있으면 창을 열고, 터치 화면에서는 입력한 글을 바로 고칩니다. */
+/** 대화 입력창 위의 버튼. 자판이 있으면 창을 열고, 터치 화면에서는 입력한 글을 바로 정리합니다. */
 export function createClarifyPill(controller: ClarifyController) {
   const { flow } = controller;
   const Popover = createPopover(controller);
@@ -116,7 +116,7 @@ export function createClarifyPill(controller: ClarifyController) {
     const isTouch = !hasKeyboard();
     const isFixed = isTouch && flow.originalOf(composer.prompt) !== null;
     const isOff = !isTouch && !settings.values.enabled;
-    const label = isWorking ? "고치는 중" : isFixed ? "원문으로 되돌리기" : isOff ? `${TITLE} 꺼짐` : TITLE;
+    const label = isWorking ? "정리하는 중" : isFixed ? "원문으로 되돌리기" : isOff ? `${TITLE} 꺼짐` : TITLE;
 
     return (
       <>
@@ -132,7 +132,7 @@ export function createClarifyPill(controller: ClarifyController) {
         <ComposerPill
           icon={ICON}
           label={label}
-          title={isTouch ? "입력한 글의 오타를 고칩니다" : "오타 정리 상태와 마지막 결과를 봅니다"}
+          title={isTouch ? "입력한 글을 정리합니다" : "글 정리 상태와 마지막 결과를 봅니다"}
           onPress={() => (isTouch ? controller.preview(agentId) : openPopover(Popover))}
         />
       </>

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | **오케스트라** (`paseo-orchestrator`) | 작업 유형별 순위표에 따라 모델을 고르고, 한도가 찼거나 계속 실패한 모델은 건너뜁니다. [설명](OVERVIEW.md) | `git:MyProject-JS/paseo-orchestrator` |
 | **Studio** (`paseo-studio`) | 게임 제작처럼 큰 요청을 분야별 팀장과 작업자에게 나누어 병렬로 처리합니다. [설명](paseo-studio/OVERVIEW.md) | `git:MyProject-JS/paseo-orchestrator:paseo-studio` |
-| **Clarify** (`paseo-clarify`) | 급하게 친 글의 오타와 문장을 작은 모델이 고친 뒤 에이전트에게 보냅니다. [설명](paseo-clarify/OVERVIEW.md) | `git:MyProject-JS/paseo-orchestrator:paseo-clarify` |
+| **Clarify** (`paseo-clarify`) | 급하게 친 글을 작은 모델이 하려는 말이 또렷하게 정리한 뒤 에이전트에게 보냅니다. [설명](paseo-clarify/OVERVIEW.md) | `git:MyProject-JS/paseo-orchestrator:paseo-clarify` |
 
 필요한 것만 설치해도 됩니다. Studio만 설치해도 동작하지만, 한도 회피와 GPU 대기 같은 기능은 오케스트라가 함께 있어야 적용됩니다.
 

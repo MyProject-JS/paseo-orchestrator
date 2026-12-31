@@ -4,6 +4,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   clarifySettings,
   clarifySubscription,
+  findsNames,
   listModelsRpc,
   rankedModels,
   saveKeyRpc,
@@ -18,11 +19,30 @@ import { ORIGINAL_TAG } from "./shared/message";
 import { Clarifier } from "./server/clarifier";
 import { EnginePool } from "./server/engine-pool";
 import { KeyStore } from "./server/key-store";
+import { readTalk } from "./server/talk";
 
 const PLUGIN_ID = "paseo-clarify";
 const KEY_PATTERN = /^[!-~]*$/;
+/** 다른 에이전트가 만든 에이전트에 붙는 표시 */
+const PARENT_LABEL = "paseo.parent-agent-id";
 
-const AGENT_GUIDE = `사용자 메시지 끝에 ${ORIGINAL_TAG}이 붙어 있으면, 앞의 글은 사용자가 급하게 친 글의 오타를 자동으로 고친 것이고 ${ORIGINAL_TAG}은 고치기 전의 글이다. 앞의 글을 기준으로 일하되, 뜻이 어색하면 ${ORIGINAL_TAG}에서 의도를 확인한다. 이 표시는 사용자에게 언급하지 않는다.`;
+/** 에이전트에게 미리 알려 둘 것. 알릴 것이 없으면 null입니다. */
+function agentGuide(settings: ClarifySettings): string | null {
+  const { style, attachOriginal } = settings;
+  if (style === "fix" && !attachOriginal) return null;
+  return [
+    "사용자의 메시지는 대개 급하게 친 글을 작은 모델이 정리한 것이다.",
+    ...(findsNames(settings)
+      ? [
+          "‘2번(알림 문구)’처럼 앞의 대화를 가리키는 말 뒤에 붙은 괄호는 그 모델이 짐작한 이름이므로, 대화와 맞지 않으면 대화를 따른다.",
+        ]
+      : []),
+    attachOriginal
+      ? `메시지 끝에 ${ORIGINAL_TAG}이 붙어 있으면 그것이 정리하기 전의 글이다. 앞의 글을 기준으로 일하되, 뜻이 어색하면 ${ORIGINAL_TAG}에서 의도를 확인한다.`
+      : "뜻이 어색하거나 대화와 맞지 않는 부탁은 짐작해서 진행하지 말고 사용자에게 확인한다.",
+    "글을 정리했다는 사실은 사용자에게 언급하지 않는다.",
+  ].join(" ");
+}
 
 const paseoHome = process.env.PASEO_HOME ?? join(homedir(), ".paseo");
 
@@ -56,9 +76,10 @@ export default function contribute(server: PluginServerContext) {
     pool.closeExcept(rankedModels(current));
   });
 
-  server.handle(clarifySubscription, async ({ text }, { push, signal }) => {
+  server.handle(clarifySubscription, async ({ text, agentId }, { push, signal, paseo }) => {
     await ready;
-    await push(await clarifier.clarify(text, signal));
+    const talk = agentId === undefined ? null : () => readTalk(paseo.agents.ref(agentId));
+    await push(await clarifier.clarify(text, talk, signal));
   });
 
   server.handle(warmUpRpc, async () => {
@@ -111,11 +132,11 @@ export default function contribute(server: PluginServerContext) {
 
   server.addHook("agent.open.before", async ({ request }) => {
     await ready;
-    const applies = current.enabled && current.attachOriginal && request.purpose !== "history" && !request.background;
-    if (!applies || !request.capabilities.appendSystemPrompt) {
-      return undefined;
-    }
-    return { ...request, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), AGENT_GUIDE] };
+    // 다른 에이전트가 시킨 일에는 사용자가 친 글이 오지 않습니다.
+    const isChat = request.purpose !== "history" && !request.background && !request.labels[PARENT_LABEL];
+    const applies = current.enabled && isChat && request.capabilities.appendSystemPrompt;
+    const guide = applies ? agentGuide(current) : null;
+    return guide ? { ...request, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), guide] } : undefined;
   });
 
   return () => {

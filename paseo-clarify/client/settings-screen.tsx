@@ -17,11 +17,13 @@ import { Text } from "react-native";
 import {
   listModelsRpc,
   MAX_RANKS,
+  REWRITE_STYLES,
   saveKeyRpc,
   statusRpc,
   testModelRpc,
   type ClarifySettings,
   type ModelOption,
+  type RewriteStyle,
 } from "../shared/clarify";
 import {
   ENGINE_IDS,
@@ -46,6 +48,15 @@ const SEND_KEYS = [
   { value: "mod-enter", label: "Ctrl+Enter" },
 ] as const;
 
+const STYLE_TEXTS: Readonly<Record<RewriteStyle, { label: string; hint: string }>> = {
+  organize: {
+    label: "하려는 말까지 정리",
+    hint: "오타를 고치고 군말을 덜어, 할 말이 여럿이면 한 줄에 하나씩 나누어 적습니다. 하지 않은 말은 보태지 않습니다.",
+  },
+  fix: { label: "오타와 문장만", hint: "오타와 띄어쓰기, 어색한 문장만 고칩니다." },
+};
+const STYLE_OPTIONS = REWRITE_STYLES.map((value) => ({ value, label: STYLE_TEXTS[value].label }));
+
 type Update = ReturnType<typeof useSettingsEditor>["update"];
 type TestResult = { ok: boolean; message: string };
 
@@ -59,17 +70,32 @@ function toOptions(values: readonly number[], unit: string) {
 
 function GeneralSection({ values, update }: { values: ClarifySettings; update: Update }) {
   return (
-    <SettingsSection title="고치는 방법">
+    <SettingsSection title="정리하는 방법">
       <SettingsCard>
         <SettingsSwitch
-          label="보내기 전에 고치기"
-          hint="전송 단축키를 누르면 오타와 문장을 고친 뒤 바로 보냅니다. Alt를 함께 누르거나 보내기 단추를 누르면 원문을 그대로 보냅니다."
+          label="보내기 전에 정리하기"
+          hint="전송 단축키를 누르면 글을 정리한 뒤 바로 보냅니다. Alt를 함께 누르거나 보내기 단추를 누르면 원문을 그대로 보냅니다."
           value={values.enabled}
           onValueChange={(enabled) => update({ enabled })}
         />
+        <SettingsSelect
+          label="정리하는 정도"
+          hint={STYLE_TEXTS[values.style].hint}
+          value={values.style}
+          options={STYLE_OPTIONS}
+          onValueChange={(style) => update({ style })}
+        />
+        {values.style === "organize" ? (
+          <SettingsSwitch
+            label="앞 대화 읽기"
+            hint="‘2번’이나 ‘아까 그 버튼’처럼 앞 대화를 가리키는 말이 있을 때만, 최근 대화를 모델에 함께 보내 무엇인지 괄호로 적습니다. 파일 경로와 비밀번호로 보이는 부분은 가립니다."
+            value={values.readsTalk}
+            onValueChange={(readsTalk) => update({ readsTalk })}
+          />
+        ) : null}
         <SettingsSwitch
           label="원문 함께 보내기"
-          hint="고친 글 아래에 원문을 붙여, 잘못 고친 곳이 있어도 에이전트가 뜻을 확인할 수 있게 합니다."
+          hint="정리한 글 아래에 원문을 붙여, 잘못 정리한 곳이 있어도 에이전트가 뜻을 확인할 수 있게 합니다."
           value={values.attachOriginal}
           onValueChange={(attachOriginal) => update({ attachOriginal })}
         />
@@ -81,7 +107,7 @@ function GeneralSection({ values, update }: { values: ClarifySettings; update: U
           onValueChange={(sendKey) => update({ sendKey })}
         />
         <SettingsSelect
-          label="고칠 글의 최대 길이"
+          label="정리할 글의 최대 길이"
           hint="이보다 긴 글은 붙여 넣은 자료로 보고 그대로 보냅니다."
           value={String(values.maxLength)}
           options={toOptions(LENGTH_OPTIONS, "자")}
@@ -89,7 +115,7 @@ function GeneralSection({ values, update }: { values: ClarifySettings; update: U
         />
         <SettingsSelect
           label="기다리는 시간"
-          hint="이 시간 안에 고치지 못하면 원문을 그대로 보냅니다."
+          hint="이 시간 안에 정리하지 못하면 원문을 그대로 보냅니다."
           value={String(values.timeoutSeconds)}
           options={toOptions(TIMEOUT_OPTIONS, "초")}
           onValueChange={(value) => update({ timeoutSeconds: Number(value) })}

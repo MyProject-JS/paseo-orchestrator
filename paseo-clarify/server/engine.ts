@@ -1,11 +1,11 @@
-import type { ClarifyPrompt } from "./prompt";
+import type { Prompt } from "./prompt";
 
 export interface Engine {
   /** 부르지 않아도 알 수 있는, 지금 쓸 수 없는 이유 */
   problem(): string | null;
-  run(prompt: ClarifyPrompt, signal: AbortSignal): Promise<string>;
+  run(prompt: Prompt, signal: AbortSignal): Promise<string>;
   /** 글을 보내기 전에 미리 준비할 것이 있는 모델만 둡니다. */
-  warmUp?(system: string): Promise<unknown>;
+  warmUp?(prompt: Prompt): Promise<unknown>;
 }
 
 export const PAUSE_SHORT_MS = 60_000;

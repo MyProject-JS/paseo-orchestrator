@@ -19,11 +19,11 @@ function setup({ direct = true, options = OPTIONS } = {}) {
   const asked = [];
   const composer = { text: "", composing: false, visible: true, busy: false, failDirect: null };
   const flow = new SendFlow({
-    clarify: (text, signal) =>
+    clarify: (id, text, signal) =>
       new Promise((resolve, reject) => {
         const fix = (fixed = text.replaceAll("햇", "했")) =>
           resolve({ status: "fixed", text: fixed, model: null, elapsedMs: 1, skipped: [] });
-        asked.push({ text, signal, fix, fail: (reason) => resolve({ status: "failed", reason }), reject });
+        asked.push({ id, text, signal, fix, fail: (reason) => resolve({ status: "failed", reason }), reject });
       }),
     notify: (message) => notices.push(message),
     settle: tick,
@@ -76,11 +76,12 @@ function setup({ direct = true, options = OPTIONS } = {}) {
   };
 }
 
-test("고친 글과 원문을 함께 보내고, 기다리는 동안만 표시한다", async () => {
+test("정리한 글과 원문을 함께 보내고, 기다리는 동안만 표시한다", async () => {
   const { send, composer, asked, sent, settled, flow } = setup();
   const done = send(TYPO);
   await settled();
   assert.deepEqual([composer.busy, flow.isWorking("a"), composer.text, sent.length], [true, true, TYPO, 0]);
+  assert.equal(asked[0].id, "a");
   asked[0].fix();
   await done;
   assert.deepEqual(sent, [["키", MESSAGE]]);
@@ -321,7 +322,7 @@ test("미리 보기는 보내지 않고 고치며, 다시 누르면 원문으로
   assert.equal(composer.text, TYPO);
   composer.text = "응";
   await preview();
-  assert.match(notices[0], /고칠 글이 없습니다/);
+  assert.match(notices[0], /정리할 글이 없습니다/);
 });
 
 test("서버가 답하지 않아도 정한 시간 뒤에는 원문을 보낸다", { timeout: 20_000 }, async (context) => {
