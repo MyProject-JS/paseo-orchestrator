@@ -64,6 +64,8 @@ export const categorySchema = z.object({
   verification: verificationSchema.default("none"),
   // 결과물을 만든 모델과 다른 회사 모델을 먼저 배정할지 여부
   crossVendorReview: z.boolean().default(false),
+  // 기존 사용자 지정 순위는 명시적으로 켰을 때만 다른 모델을 허용합니다.
+  autoFallbacks: z.boolean().optional(),
   candidates: z.array(candidateSchema).default([]),
 });
 export type OrchestratorCategory = z.infer<typeof categorySchema>;
@@ -464,6 +466,7 @@ export const orchestratorSettingsSchema = z.object({
   delegationMode: delegationModeSchema.default("active"),
   // 연속으로 실패한 모델을 잠시 쉬게 하고 다음 순위를 쓰는 기능
   autoCircuitBreaker: z.boolean().default(true),
+  autoFallbacks: z.boolean().default(true),
   // 세션(5시간) / 주간 잔여 한도 임계치(%)
   minSessionRemainingPct: z.number().min(0).max(95).default(10),
   minWeeklyRemainingPct: z.number().min(0).max(95).default(10),
@@ -477,6 +480,12 @@ const chainKey = (candidates: readonly OrchestratorCandidate[]): string =>
       [c.provider, c.model, c.modeId, c.thinkingOptionId ?? "", inferQuotaPool(c.provider, c.model, c.quotaPool)].join("/"),
     )
     .join(" ");
+
+export function usesAutoFallbacks(category: OrchestratorCategory): boolean {
+  if (category.autoFallbacks !== undefined) return category.autoFallbacks;
+  const preset = DEFAULT_CATEGORIES.find((c) => c.id === category.id);
+  return !!preset && chainKey(preset.candidates) === chainKey(category.candidates);
+}
 
 /** v5에서 v6로 바뀐 작업의 이전 기본 순위. */
 const V5_CHAINS: Readonly<Record<string, OrchestratorCandidate[]>> = {
@@ -609,7 +618,7 @@ function migrateToV3(
 export const orchestratorSettings = defineSettings({
   id: "orchestrator",
   scope: "host",
-  version: 6,
+  version: 7,
   schema: orchestratorSettingsSchema,
   migrate: migrateOrchestratorSettings,
 });
@@ -637,6 +646,11 @@ export function inferQuotaPool(
     return "codex";
   }
   return "other";
+}
+
+/** '기타'는 서로 다른 공급자의 한도를 공유하지 않습니다. */
+export function quotaKey(pool: QuotaPool, provider?: string): string {
+  return pool === "other" && provider ? `other:${provider.toLowerCase()}` : pool;
 }
 
 /** 쿼터 풀의 사용자 친화적 한국어 표시 이름. */
@@ -739,6 +753,7 @@ export const catalogProviderInfoSchema = z.object({
 
 export const quotaPoolSummarySchema = z.object({
   pool: quotaPoolSchema,
+  provider: z.string().optional(),
   label: z.string(),
   status: z.string(),
   sessionRemainingPct: z.number().nullable(),
@@ -863,6 +878,8 @@ export const catalogRpc = defineRpc({
   output: z.object({
     providers: z.array(catalogProviderInfoSchema),
     models: z.array(catalogModelOptionSchema),
+    autoFallbacks: z.record(z.string(), z.array(candidateSchema)),
+    unavailableModels: z.array(z.string()),
     quotaPools: z.array(quotaPoolSummarySchema),
     toolServers: z.array(catalogToolServerSchema),
     workerHealth: z.array(workerModelHealthSchema),

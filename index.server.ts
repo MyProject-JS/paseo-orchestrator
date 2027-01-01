@@ -17,17 +17,19 @@ import {
   orchestratorSettings,
   resetHealthRpc,
   type OrchestraTimelineData,
+  type OrchestratorCategory,
   type OrchestratorSettingsValues,
   type QuotaPoolSummary,
   type ResolvedQuotaPool,
 } from "./shared/orchestrator";
-import { recommendCategoryRankings } from "./shared/auto-rank";
+import { getAutoFallbacks, recommendCategoryRankings, type AutoRankProviderInput } from "./shared/auto-rank";
 import {
   buildCategoryRules,
   describeRouteFailure,
   matchCategory,
   producesReviewableWork,
   resolveCandidateForCategory,
+  unavailableReason,
   type ProviderAvailabilityMap,
   type ResolveRouteResult,
 } from "./server/resolve";
@@ -154,7 +156,8 @@ function buildQuotaPoolSummaries(
 
     summaries.push({
       pool,
-      label: getQuotaPoolLabel(pool),
+      provider: providerId,
+      label: pool === "other" ? `${entry.providerId} 지갑` : getQuotaPoolLabel(pool),
       status: entry.status,
       sessionRemainingPct: extractRemainingPct(sessionWin),
       sessionResetsAt: sessionWin?.resetsAt ?? null,
@@ -225,11 +228,11 @@ async function readProvidersAndUsage(paseo: AgentToolContext["paseo"]) {
 
   const providerMap: ProviderAvailabilityMap = {};
   for (const entry of entries) {
-    const modelIds = new Set<string>((entry.models ?? []).map((m) => m.id));
+    const modelIds = new Set((entry.models ?? []).filter((m) => m.isSelectable !== false).map((m) => m.id));
     providerMap[entry.provider] = {
       status: entry.status,
       enabled: entry.enabled !== false,
-      availableModels: modelIds.size > 0 ? modelIds : undefined,
+      availableModels: entry.models?.length ? modelIds : undefined,
     };
   }
 
@@ -240,7 +243,11 @@ async function readProvidersAndUsage(paseo: AgentToolContext["paseo"]) {
       ? buildQuotaPoolSummaries(usageRes.value.providers, fetchedAt)
       : [];
 
-  return { entries, providerMap, providerSnapshotFailed, quotaSummaries, fetchedAt };
+  const rankProviders: AutoRankProviderInput[] = entries.map((entry) => ({
+    ...entry,
+    enabled: entry.enabled !== false,
+  }));
+  return { entries, rankProviders, providerMap, providerSnapshotFailed, quotaSummaries, fetchedAt };
 }
 
 /**
@@ -408,8 +415,7 @@ export default function contribute(server: PluginServerContext) {
       console.error("[paseo-orchestrator] 초기 설정 캐시 로드 실패:", error);
     });
 
-  const readEnabledWorkspaces = async (paseo: AgentToolContext["paseo"]) => {
-    const ids = (await readCachedSettings())?.enabledWorkspaceIds ?? [];
+  const readEnabledWorkspaces = async (paseo: AgentToolContext["paseo"], ids: string[]) => {
     const names = new Map<string, string>();
     try {
       if (ids.length > 0) {
@@ -424,15 +430,31 @@ export default function contribute(server: PluginServerContext) {
     return ids.map((id) => ({ id, name: names.get(id) ?? null }));
   };
 
+  const liveFallbacks = (
+    providers: AutoRankProviderInput[],
+    values: OrchestratorSettingsValues | null,
+    categories: OrchestratorCategory[] = values?.categories ?? [],
+  ) => values?.autoFallbacks
+    ? getAutoFallbacks(providers, categories)
+    : {};
+
   // 설정 화면 및 팝오버용 프로바이더·모델·쿼터 지갑 카탈로그 RPC
   server.handle(catalogRpc, async (_input, { paseo }) => {
-    const [{ entries, quotaSummaries, fetchedAt }, toolRegistry, enabledWorkspaces] =
+    const current = await settings.read();
+    const values = current.status === "ready" ? current.values : null;
+    const [snapshot, toolRegistry, enabledWorkspaces] =
       await Promise.all([
         readProvidersAndUsage(paseo),
         loadToolServerRegistry(),
-        readEnabledWorkspaces(paseo),
+        readEnabledWorkspaces(paseo, values?.enabledWorkspaceIds ?? []),
       ]);
 
+    const { entries, rankProviders, providerMap, providerSnapshotFailed, quotaSummaries, fetchedAt } = snapshot;
+    const unavailableModels = new Set(
+      (values?.categories ?? []).flatMap((cat) => cat.candidates)
+        .filter((c) => unavailableReason(providerMap, providerSnapshotFailed, c))
+        .map((c) => `${c.provider}/${c.model}`),
+    );
     const providers = entries.map((entry) => ({
       provider: entry.provider,
       label: entry.label ?? entry.provider,
@@ -440,7 +462,7 @@ export default function contribute(server: PluginServerContext) {
       enabled: entry.enabled !== false,
       modes: (entry.modes ?? []).map((mode) => ({
         id: mode.id,
-        label: mode.label,
+        label: mode.label ?? mode.id,
         isUnattended: mode.isUnattended,
       })),
       defaultModeId: entry.defaultModeId ?? undefined,
@@ -450,7 +472,7 @@ export default function contribute(server: PluginServerContext) {
       (entry.models ?? []).map((model) => ({
         provider: entry.provider,
         model: model.id,
-        label: model.label,
+        label: model.label ?? model.id,
         description: model.description,
         legacy: model.legacy,
         isDefault: model.isDefault,
@@ -459,7 +481,7 @@ export default function contribute(server: PluginServerContext) {
         quotaPool: inferQuotaPool(entry.provider, model.id, "auto"),
         thinkingOptions: (model.thinkingOptions ?? []).map((opt) => ({
           id: opt.id,
-          label: opt.label,
+          label: opt.label ?? opt.id,
         })),
         defaultThinkingOptionId: model.defaultThinkingOptionId ?? undefined,
       })),
@@ -469,6 +491,8 @@ export default function contribute(server: PluginServerContext) {
     return {
       providers,
       models,
+      autoFallbacks: liveFallbacks(rankProviders, values),
+      unavailableModels: [...unavailableModels],
       quotaPools: quotaSummaries,
       toolServers,
       workerHealth: healthTracker.getSnapshots(),
@@ -489,7 +513,7 @@ export default function contribute(server: PluginServerContext) {
 
   // 현재 Paseo 프로바이더·모델 목록을 읽어 작업 카테고리별 최적 모델 순위를 자동 계산하는 RPC
   server.handle(autoRankRpc, async (input, { paseo }) => {
-    const [{ entries }, currentSettings] = await Promise.all([
+    const [{ rankProviders }, currentSettings] = await Promise.all([
       readProvidersAndUsage(paseo),
       settings.read(),
     ]);
@@ -516,32 +540,7 @@ export default function contribute(server: PluginServerContext) {
         : baseCategories;
 
     return recommendCategoryRankings({
-      providers: entries.map((entry) => ({
-        provider: entry.provider,
-        label: entry.label ?? entry.provider,
-        status: entry.status,
-        enabled: entry.enabled !== false,
-        modes: (entry.modes ?? []).map((m) => ({
-          id: m.id,
-          label: m.label,
-          isUnattended: m.isUnattended,
-        })),
-        defaultModeId: entry.defaultModeId ?? undefined,
-        models: (entry.models ?? []).map((m) => ({
-          id: m.id,
-          label: m.label,
-          description: m.description,
-          legacy: m.legacy,
-          isDefault: m.isDefault,
-          isSelectable: m.isSelectable,
-          contextWindowMaxTokens: m.contextWindowMaxTokens,
-          thinkingOptions: (m.thinkingOptions ?? []).map((t) => ({
-            id: t.id,
-            label: t.label,
-          })),
-          defaultThinkingOptionId: m.defaultThinkingOptionId ?? undefined,
-        })),
-      })),
+      providers: rankProviders,
       categories: targetCategories,
       strategy: input.strategy,
       maxCandidates: input.maxCandidates,
@@ -586,7 +585,7 @@ export default function contribute(server: PluginServerContext) {
     }
 
     // 3. 프로바이더 상태 및 캐시된 사용량 조회
-    const [{ providerMap, providerSnapshotFailed, quotaSummaries }, toolRegistry, callerModel] =
+    const [{ rankProviders, providerMap, providerSnapshotFailed, quotaSummaries }, toolRegistry, callerModel] =
       await Promise.all([
         readProvidersAndUsage(paseo),
         loadToolServerRegistry(),
@@ -728,6 +727,9 @@ export default function contribute(server: PluginServerContext) {
     const routeId = `rt_${randomUUID().slice(0, 8)}`;
     const result = resolveCandidateForCategory({
       settings: values,
+      autoFallbacks: matched.kind === "exact" || matched.kind === "single"
+        ? liveFallbacks(rankProviders, values, [matched.category])[resolvedCategoryId]
+        : undefined,
       categoryQuery: input.category,
       taskSummary: input.taskSummary,
       workspaceId: agent.workspaceId,
@@ -902,7 +904,12 @@ export default function contribute(server: PluginServerContext) {
         }
         categories = [matched.category];
       }
-      const { quotaSummaries } = await readProvidersAndUsage(paseo);
+      const { rankProviders, providerMap, providerSnapshotFailed, quotaSummaries } =
+        await readProvidersAndUsage(paseo);
+      const fallbacks = liveFallbacks(rankProviders, currentSettings.values, categories);
+      const automaticModels = new Set(
+        Object.values(fallbacks).flat().map((c) => `${c.provider}/${c.model}`),
+      );
       const activeHere = isOrchestratorActiveForWorkspace(
         currentSettings.values,
         agent.workspaceId,
@@ -911,14 +918,24 @@ export default function contribute(server: PluginServerContext) {
       return {
         text: [
           `오케스트레이터 상태(현재 워크스페이스): ${activeHere ? "ON" : "OFF"} · 위임 방식: ${currentSettings.values.delegationMode === "active" ? "능동" : "수동"}`,
+          ...(!input.category && automaticModels.size
+            ? [`자동 예비 후보(작업별 순서는 개별 조회): ${[...automaticModels].join(", ")}`]
+            : []),
           ...categories.map((cat) => {
             const chain = cat.candidates
-              .map((c, idx) => `${idx + 1}. ${c.provider}/${c.model}`)
+              .map((c, idx) => {
+                const missing = unavailableReason(providerMap, providerSnapshotFailed, c);
+                return `${idx + 1}. ${c.provider}/${c.model}${missing ? " (사용 불가)" : ""}`;
+              })
               .join(" → ");
             const gpuTag = cat.requiresLocalGpu ? " [GPU 동시 1건]" : "";
             const toolTag =
               cat.toolServers.length > 0 ? ` [도구: ${cat.toolServers.join(", ")}]` : "";
-            return `- ${cat.id} (${cat.label})${gpuTag}${toolTag}: ${chain || "(후보 없음)"}`;
+            const extra = fallbacks[cat.id] ?? [];
+            const automatic = !extra.length ? "" : input.category
+              ? ` · 자동 예비: ${extra.map((c) => `${c.provider}/${c.model}`).join(" → ")}`
+              : ` · 자동 예비 ${extra.length}개`;
+            return `- ${cat.id} (${cat.label})${gpuTag}${toolTag}: ${chain || "(후보 없음)"}${automatic}`;
           }),
           "",
           "쿼터 지갑 캐시:",

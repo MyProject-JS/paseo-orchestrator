@@ -1,10 +1,13 @@
 import {
   inferQuotaPool,
+  quotaKey,
   resolveUnattendedModeId,
+  usesAutoFallbacks,
   type AutoRankCategoryResult,
   type AutoRankProviderSummary,
   type AutoRankStrategy,
   type OrchestratorCandidate,
+  type OrchestratorCategory,
   type ResolvedQuotaPool,
   type VerificationKind,
 } from "./orchestrator";
@@ -597,7 +600,7 @@ function buildModelProfile(
     provider,
     providerLabel,
     model: model.id,
-    label: model.label,
+    label: model.label ?? model.id,
     modeId: resolveUnattendedModeId(provider, providerEntry.modes, providerEntry.defaultModeId),
     quotaPool,
     vendor,
@@ -637,7 +640,7 @@ function discoverEligibleModels(providers: readonly AutoRankProviderInput[]): {
     }
 
     const selectable = rawModels.filter(
-      (m) => m.isSelectable !== false && !isBlockedWorkerModel(entry.provider, m.id, m.label),
+      (m) => m.id.trim() && m.isSelectable !== false && !isBlockedWorkerModel(entry.provider, m.id, m.label),
     );
 
     // 같은 프로바이더 내 동일 모델 계열의 최신 버전을 계산합니다.
@@ -945,6 +948,21 @@ function shortPoolName(pool: ResolvedQuotaPool): string {
   }
 }
 
+/** 저장된 순위를 수정하지 않고 현재 목록의 미등록 모델을 지갑별로 한 개씩 보충합니다. */
+export function getAutoFallbacks(
+  providers: readonly AutoRankProviderInput[],
+  categories: readonly OrchestratorCategory[],
+): Record<string, OrchestratorCandidate[]> {
+  const targets = categories.filter((c) => c.candidates.length > 0 && usesAutoFallbacks(c));
+  if (!targets.length || !providers.length) return {};
+  // 생성 거부 때마다 후보군이 계속 늘지 않도록 일시적인 실패·한도는 배정 단계에서만 검사합니다.
+  const result = recommendCategoryRankings({ providers, categories: targets, fallbacksOnly: true });
+  return Object.fromEntries(result.recommendations.map((r) => [r.categoryId, r.candidates]));
+}
+
+const modelKey = (c: Pick<OrchestratorCandidate, "provider" | "model">) =>
+  `${c.provider.trim()}/${c.model.trim()}`.toLowerCase();
+
 /**
  * 현재 Paseo에 설치·준비된 프로바이더와 모델 목록을 분석해 카테고리별 최적 모델 순위를 자동 추천합니다.
  *
@@ -958,6 +976,7 @@ export function recommendCategoryRankings(input: {
   categories: readonly AutoRankCategoryInput[];
   strategy?: AutoRankStrategy;
   maxCandidates?: number;
+  fallbacksOnly?: boolean;
   unhealthyModels?: ReadonlySet<string>;
   generatedAt?: string;
 }): AutoRankResult {
@@ -966,7 +985,7 @@ export function recommendCategoryRankings(input: {
   const generatedAt = input.generatedAt ?? new Date().toISOString();
 
   const { providerSummaries, models } = discoverEligibleModels(input.providers);
-  const distinctPools = new Set(models.map((m) => m.quotaPool));
+  const distinctPools = new Set(models.map((m) => quotaKey(m.quotaPool, m.provider)));
 
   // 교차 코드 검수(code-review) 다양성을 위해 코딩 1순위 벤더를 먼저 파악합니다.
   const codingArchetype = ARCHETYPES.coding!;
@@ -1008,30 +1027,32 @@ export function recommendCategoryRankings(input: {
       });
 
     const picked: ProfiledModel[] = [];
-    const usedPools = new Set<ResolvedQuotaPool>();
-    const usedKeys = new Set<string>();
+    const usedPools = new Set<string>();
+    const saved = input.fallbacksOnly ? category.candidates ?? [] : [];
+    const usedKeys = new Set(saved.map(modelKey));
 
     // 1차 패스: 서로 다른 한도 지갑(quotaPool)에서 최고 점수 모델을 1개씩 뽑아 분산 배치합니다.
     for (const item of ranked) {
-      if (picked.length >= maxCandidates) {
+      if (!input.fallbacksOnly && picked.length >= maxCandidates) {
         break;
       }
-      if (usedPools.has(item.model.quotaPool)) {
+      const pool = quotaKey(item.model.quotaPool, item.model.provider);
+      const key = modelKey(item.model);
+      if (usedPools.has(pool) || usedKeys.has(key) || (input.fallbacksOnly && item.model.legacy)) {
         continue;
       }
-      const key = `${item.model.provider}/${item.model.model}`;
-      usedPools.add(item.model.quotaPool);
+      usedPools.add(pool);
       usedKeys.add(key);
       picked.push(item.model);
     }
 
     // 2차 패스: 사용 가능한 지갑이 부족(예: 단일 프로바이더만 활성)할 때 같은 지갑 내 예비 모델로 채웁니다.
-    if (picked.length < maxCandidates) {
+    if (!input.fallbacksOnly && picked.length < maxCandidates) {
       for (const item of ranked) {
         if (picked.length >= maxCandidates) {
           break;
         }
-        const key = `${item.model.provider}/${item.model.model}`;
+        const key = modelKey(item.model);
         if (usedKeys.has(key)) {
           continue;
         }
@@ -1048,9 +1069,9 @@ export function recommendCategoryRankings(input: {
       quotaPool: model.quotaPool,
     }));
 
-    const uniquePoolsInPick = new Set(picked.map((m) => m.quotaPool)).size;
+    const uniquePoolsInPick = usedPools.size;
     const summaryChain = picked
-      .map((m, idx) => `${idx + 1}순위 ${m.label}(${shortPoolName(m.quotaPool)})`)
+      .map((m, idx) => `${idx + 1}순위 ${m.label}(${m.quotaPool === "other" ? m.providerLabel : shortPoolName(m.quotaPool)})`)
       .join(" → ");
     const reason =
       picked.length > 0

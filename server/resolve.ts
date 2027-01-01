@@ -1,6 +1,7 @@
 import {
   getActiveQuota,
   inferQuotaPool,
+  quotaKey,
   type OrchestratorCandidate,
   type OrchestratorCategory,
   type OrchestratorSettingsValues,
@@ -25,6 +26,22 @@ export interface ProviderAvailabilityMap {
   };
 }
 
+/** 스냅샷 조회 실패 시에는 저장된 후보의 가용성을 단정하지 않습니다. */
+export function unavailableReason(
+  providers: ProviderAvailabilityMap,
+  snapshotFailed: boolean | undefined,
+  candidate: OrchestratorCandidate,
+): string | undefined {
+  const info = providers[candidate.provider.trim()];
+  if (!info) return snapshotFailed ? undefined : "프로바이더가 현재 목록에 없음";
+  if (!info.enabled) return "프로바이더 비활성화됨";
+  if (info.status !== "ready") return `프로바이더 상태 불가(${info.status})`;
+  if (info.availableModels && !info.availableModels.has(candidate.model.trim())) {
+    return "해당 모델이 현재 카탈로그에 없음";
+  }
+  return undefined;
+}
+
 /** 카테고리 매칭 결과. */
 export type CategoryMatchResult =
   | { kind: "exact" | "single"; category: OrchestratorCategory }
@@ -39,6 +56,7 @@ export interface ResolveRouteInput {
   workspaceId: string | null;
   callerIsWorker: boolean;
   providerMap: ProviderAvailabilityMap;
+  autoFallbacks?: readonly OrchestratorCandidate[];
   providerSnapshotFailed?: boolean;
   quotaSummaries: readonly QuotaPoolSummary[];
   // 호스트 전체에서 현재 running/initializing(또는 예약 중)인 동일 카테고리 워커 수
@@ -388,7 +406,7 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
   );
   const quotaByPool = new Map<string, QuotaPoolSummary>();
   for (const summary of input.quotaSummaries) {
-    quotaByPool.set(summary.pool, summary);
+    quotaByPool.set(quotaKey(summary.pool, summary.provider), summary);
   }
 
   const skipped: Array<{ rank: number; providerModel: string; reason: string }> = [];
@@ -404,7 +422,8 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
   const authorVendors = new Set(
     category.crossVendorReview ? (input.authorModels ?? []).map(vendorOf) : [],
   );
-  const trimmedCandidates = category.candidates.map((candidate) => ({
+  const candidates = category.candidates.concat(input.autoFallbacks ?? []);
+  const trimmedCandidates = candidates.map((candidate) => ({
     ...candidate,
     provider: candidate.provider.trim(),
     model: candidate.model.trim(),
@@ -471,6 +490,7 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
           undefined),
       warnings: [
         ...commonWarnings,
+        ...(picked.rank > category.candidates.length ? ["현재 모델 목록에서 자동으로 보충한 예비 후보입니다."] : []),
         ...(picked.sameVendor ? [SAME_VENDOR_WARNING] : []),
         ...warnings,
       ],
@@ -490,44 +510,15 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
       continue;
     }
 
-    if (failedPoolSet.has(pool)) {
+    const poolKey = quotaKey(pool, candidate.provider);
+    if (failedPoolSet.has(poolKey) || failedPoolSet.has(pool)) {
       skipped.push({ rank, providerModel, reason: `쿼터 풀(${pool}) 소진으로 제외됨` });
       continue;
     }
-
-    // 프로바이더 가용성 검사: Paseo SDK의 실제 준비 완료 상태값은 "ready"입니다.
-    // 스냅샷 조회에 성공했는데 목록에 없는 공급자도 사용 불가로 제외합니다.
-    const providerInfo = input.providerMap[candidate.provider];
-    if (!providerInfo) {
-      if (!input.providerSnapshotFailed) {
-        skipped.push({
-          rank,
-          providerModel,
-          reason: "프로바이더가 현재 목록에 없음",
-        });
-        continue;
-      }
-    } else {
-      if (!providerInfo.enabled) {
-        skipped.push({ rank, providerModel, reason: "프로바이더 비활성화됨" });
-        continue;
-      }
-      if (providerInfo.status !== "ready") {
-        skipped.push({
-          rank,
-          providerModel,
-          reason: `프로바이더 상태 불가(${providerInfo.status})`,
-        });
-        continue;
-      }
-      if (
-        providerInfo.availableModels &&
-        providerInfo.availableModels.size > 0 &&
-        !providerInfo.availableModels.has(candidate.model)
-      ) {
-        skipped.push({ rank, providerModel, reason: "해당 모델이 현재 카탈로그에 없음" });
-        continue;
-      }
+    const unavailable = unavailableReason(input.providerMap, input.providerSnapshotFailed, candidate);
+    if (unavailable) {
+      skipped.push({ rank, providerModel, reason: unavailable });
+      continue;
     }
 
     const unattachableTools = input.toolUnsupportedProviders?.has(candidate.provider)
@@ -546,7 +537,7 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
     }
 
     // 캐시된 쿼터 한도 검사(usage 리포트 상태값은 "available"이 맞습니다)
-    const quota = quotaByPool.get(pool);
+    const quota = quotaByPool.get(poolKey) ?? quotaByPool.get(pool);
     let lowQuotaReason: string | null = null;
     if (quota && quota.status === "available") {
       const active = getActiveQuota(quota, nowMs);

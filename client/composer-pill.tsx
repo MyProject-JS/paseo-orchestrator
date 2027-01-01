@@ -6,6 +6,7 @@ import { useAgent, useSettings } from "@getpaseo/plugin/client";
 import { ComposerPill, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo } from "react";
 import { Pressable, Text, View } from "react-native";
+import { useCatalog } from "./use-catalog";
 import {
   getShortModelName,
   groupCategories,
@@ -22,6 +23,8 @@ function OrchestratorPopover({
   close,
 }: PluginComposerPillPopoverProps) {
   const settings = useSettings(orchestratorSettings);
+  const catalog = useCatalog(settings.status === "ready" ? settings.revision : undefined).data;
+  const unavailableModels = new Set(catalog?.unavailableModels);
   const toast = useToast();
 
   const baseFont = theme.fontSize?.base ?? 14;
@@ -243,8 +246,14 @@ function OrchestratorPopover({
                 </Text>
                 <Text style={styles.chain}>
                   {cat.candidates
-                    .map((c, i) => `${i + 1}. ${getShortModelName(c.model)}`)
+                    .map((c, i) => {
+                      const missing = unavailableModels.has(`${c.provider}/${c.model}`);
+                      return `${i + 1}. ${getShortModelName(c.model)}${missing ? " (사용 불가)" : ""}`;
+                    })
                     .join(" → ") || "후보 없음"}
+                  {catalog?.autoFallbacks[cat.id]?.length
+                    ? `\n자동 예비 · ${catalog.autoFallbacks[cat.id]!.map((c) => getShortModelName(c.model)).join(" → ")}`
+                    : ""}
                 </Text>
               </View>
             ))}

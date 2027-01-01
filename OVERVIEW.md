@@ -14,6 +14,12 @@ Configure ranked fallback models per task category inside Paseo and let the main
 8. Other plugins on the same host can request the same routing through a local link (named pipe on Windows, socket file elsewhere). `paseo-studio` uses it, so quotas, recent failures, GPU slots, tool servers, and completion checks apply to its workers too.
 9. Spawned workers appear in the native Subagents track and log a one-line routing summary row to the parent timeline.
 
+## Automatic fallback models
+
+On each assignment, the plugin checks ready, enabled providers and appends up to one additional selectable current model per quota pool to each eligible ranking. Providers in the “other” group have separate pools. The list is computed in memory and uses the same quota, health, tool and review checks as saved candidates. The settings screen and composer popover refresh every 30 seconds while open.
+
+Automatic fallbacks start enabled for presets and newly recommended rankings. Existing customized rankings, including earlier recommendations that differ from presets, keep their saved candidates until enabled individually. Editing candidates turns off automatic additions for that category. An empty ranking stays empty. Studio receives the live choices through the routing link. Reading the saved settings file alone only returns the saved list.
+
 ## Data and limits
 
 - Reads provider catalog and cached usage summaries from the local Paseo daemon without triggering manual Antigravity refreshes.

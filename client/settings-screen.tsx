@@ -11,12 +11,11 @@ import {
   useToast,
   type SettingsInputHandle,
 } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
+import { useCatalog } from "./use-catalog";
 import { useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   autoRankRpc,
-  catalogRpc,
   DEFAULT_CATEGORIES,
   formatQuotaSummary,
   getQuotaPoolLabel,
@@ -24,8 +23,10 @@ import {
   groupCategories,
   inferQuotaPool,
   orchestratorSettings,
+  quotaKey,
   resetHealthRpc,
   resolveUnattendedModeId,
+  usesAutoFallbacks,
   type AutoRankCategoryResult,
   type AutoRankProviderSummary,
   type AutoRankStrategy,
@@ -86,7 +87,6 @@ interface AutoRankPreviewState {
  */
 export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(orchestratorSettings);
-  const fetchCatalog = useRpc(catalogRpc);
   const fetchAutoRank = useRpc(autoRankRpc);
   const resetHealth = useRpc(resetHealthRpc);
   const toast = useToast();
@@ -109,11 +109,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
   // 카테고리는 한 번에 하나만 펼칩니다.
   const [openCategoryId, setOpenCategoryId] = useState<string | null>(null);
 
-  const catalogQuery = useQuery({
-    queryKey: ["paseo-orchestrator", "catalog"],
-    queryFn: () => fetchCatalog({}),
-    staleTime: 15_000,
-  });
+  const catalogQuery = useCatalog(settings.status === "ready" ? settings.revision : undefined);
 
   const baseFont = theme.fontSize?.base ?? 14;
   const smFont = theme.fontSize?.sm ?? 12;
@@ -324,7 +320,8 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
   };
 
   // 드롭다운용 통합 provider/model 옵션 목록
-  const modelOptions = (catalog?.models ?? []).map((m) => ({
+  const selectableModels = (catalog?.models ?? []).filter((m) => m.isSelectable !== false);
+  const modelOptions = selectableModels.map((m) => ({
     label: `${m.label} (${m.provider})`,
     value: `${m.provider}/${m.model}`,
   }));
@@ -334,25 +331,21 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
   );
   const readyProviderIds = new Set(readyProviders.map((p) => p.provider));
   const readyModelKeys = new Set(
-    (catalog?.models ?? [])
+    selectableModels
       .filter((m) => readyProviderIds.has(m.provider))
       .map((m) => `${m.provider}/${m.model}`),
   );
   const usedProviderIds = new Set(
-    values.categories.flatMap((c) => c.candidates.map((cand) => cand.provider)),
+    values.categories.flatMap((c) =>
+      [...c.candidates, ...(catalog?.autoFallbacks[c.id] ?? [])].map((cand) => cand.provider),
+    ),
   );
   const unusedReadyProviders = readyProviders.filter((p) => !usedProviderIds.has(p.provider));
-  const unavailableCandidateCount =
-    catalog && readyProviders.length > 0
-      ? values.categories.reduce(
-          (sum, cat) =>
-            sum +
-            cat.candidates.filter(
-              (cand) => !readyModelKeys.has(`${cand.provider}/${cand.model}`),
-            ).length,
-          0,
-        )
-      : 0;
+  const unavailableModels = new Set(catalog?.unavailableModels);
+  const unavailableCandidateCount = values.categories.reduce(
+    (sum, cat) => sum + cat.candidates.filter((c) => unavailableModels.has(`${c.provider}/${c.model}`)).length,
+    0,
+  );
 
   const formatCandidateLabel = (candidate: OrchestratorCandidate) => {
     const label =
@@ -398,6 +391,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
       return {
         ...cat,
         candidates: rec.candidates,
+        autoFallbacks: cat.autoFallbacks ?? true,
       };
     });
     const changedCount = autoRankPreview.recommendations.filter((r) => r.changed).length;
@@ -426,7 +420,9 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
         return;
       }
       const nextCategories = values.categories.map((cat) =>
-        cat.id === category.id ? { ...cat, candidates: rec.candidates } : cat,
+        cat.id === category.id
+          ? { ...cat, candidates: rec.candidates, autoFallbacks: cat.autoFallbacks ?? true }
+          : cat,
       );
       await saveNext(
         { ...values, categories: nextCategories },
@@ -471,9 +467,12 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
     categoryId: string,
     updater: (category: OrchestratorCategory) => OrchestratorCategory,
   ) => {
-    const nextCategories = values.categories.map((cat) =>
-      cat.id === categoryId ? updater(cat) : cat,
-    );
+    const nextCategories = values.categories.map((cat) => {
+      if (cat.id !== categoryId) return cat;
+      const next = updater(cat);
+      // 직접 뺀 모델이 곧바로 자동 예비 후보로 복귀하지 않게 합니다.
+      return next.candidates !== cat.candidates ? { ...next, autoFallbacks: false } : next;
+    });
     void saveNext({ ...values, categories: nextCategories });
   };
 
@@ -530,7 +529,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
 
   const addCandidate = (categoryId: string) => {
     const firstReadyModel =
-      catalog?.models.find((m) => readyProviderIds.has(m.provider)) ?? catalog?.models[0];
+      selectableModels.find((m) => readyProviderIds.has(m.provider)) ?? selectableModels[0];
     const providerInfo = firstReadyModel
       ? catalog?.providers.find((p) => p.provider === firstReadyModel.provider)
       : undefined;
@@ -604,7 +603,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
     }
     if (initialCandidates.length === 0) {
       const fallbackModel =
-        catalog?.models.find((m) => readyProviderIds.has(m.provider)) ?? catalog?.models[0];
+        selectableModels.find((m) => readyProviderIds.has(m.provider)) ?? selectableModels[0];
       const fallbackProviderInfo = fallbackModel
         ? catalog?.providers.find((p) => p.provider === fallbackModel.provider)
         : undefined;
@@ -649,6 +648,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
         requiresLocalGpu: newCategoryGpu,
       }),
       crossVendorReview: false,
+      autoFallbacks: true,
       candidates: initialCandidates,
     };
     const ok = await saveNext(
@@ -672,15 +672,18 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
         const label =
           catalog?.models.find((m) => m.provider === c.provider && m.model === c.model)?.label ??
           c.model;
-        return `${index + 1}순위 ${label}`;
+        const missing = unavailableModels.has(`${c.provider}/${c.model}`);
+        return `${index + 1}순위 ${label}${missing ? " (사용 불가)" : ""}`;
       })
       .join(" → ") || "후보 없음";
 
   // 접힌 상태에서는 이름과 순위 요약만, 펼치면 기존 편집 영역을 보여줍니다.
   const renderCategory = (category: OrchestratorCategory) => {
     const isOpen = openCategoryId === category.id;
+    const extra = catalog?.autoFallbacks[category.id] ?? [];
     const distinctPools = new Set(
-      category.candidates.map((c) => inferQuotaPool(c.provider, c.model, c.quotaPool)),
+      [...category.candidates, ...extra].map((c) =>
+        quotaKey(inferQuotaPool(c.provider, c.model, c.quotaPool), c.provider)),
     );
     const singlePoolWarning = category.candidates.length >= 2 && distinctPools.size === 1;
     const isConfirmingDelete = confirmDeleteId === category.id;
@@ -691,7 +694,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
       <View key={category.id}>
         <SettingsAction
           label={category.requiresLocalGpu ? `${category.label} (GPU 1건)` : category.label}
-          hint={describeChain(category)}
+          hint={describeChain(category) + (extra.length ? ` · 자동 예비 ${extra.length}개` : "")}
           actionLabel={isOpen ? "접기" : "열기"}
           onPress={() => {
             setConfirmDeleteId(null);
@@ -876,9 +879,25 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
               );
             })}
 
+            <SettingsSwitch
+              label="이 작업에 자동 예비 후보 사용"
+              hint={!values.autoFallbacks
+                ? "모델 자동 추천에서 전체 스위치를 먼저 켜세요."
+                : extra.length
+                  ? extra.map((c) => `${formatCandidateLabel(c)} (${c.provider})`).join(" → ")
+                  : usesAutoFallbacks(category)
+                    ? "현재 추가할 예비 후보가 없습니다."
+                    : "저장한 순위의 모델만 사용합니다."}
+              value={values.autoFallbacks && usesAutoFallbacks(category)}
+              disabled={settings.saving || !values.autoFallbacks}
+              onValueChange={(next) =>
+                updateCategory(category.id, (cat) => ({ ...cat, autoFallbacks: next }))
+              }
+            />
+
             <SettingsAction
               label="이 카테고리만 자동 추천"
-              hint="현재 Paseo에서 사용 가능한 모델 목록을 읽어 이 작업에 맞는 1~3순위로 다시 채웁니다."
+              hint={`현재 사용 가능한 모델로 이 작업의 순위를 최대 ${autoRankMaxCandidates}개까지 다시 채웁니다.`}
               actionLabel={autoRankBusy ? "계산 중..." : "자동 추천"}
               disabled={settings.saving || autoRankBusy}
               onPress={() => void autoRankSingleCategory(category)}
@@ -1039,7 +1058,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
               <Text style={styles.statusText}>프로바이더 및 한도 캐시를 읽는 중...</Text>
             ) : catalog?.quotaPools.length ? (
               catalog.quotaPools.map((pool) => (
-                <View key={pool.pool} style={styles.quotaRow}>
+                <View key={quotaKey(pool.pool, pool.provider)} style={styles.quotaRow}>
                   <View>
                     <Text style={styles.quotaTitle}>{pool.label}</Text>
                     {pool.note ? (
@@ -1060,6 +1079,13 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
 
       <SettingsSection title="모델 자동 추천 (현재 프로바이더 기준)">
         <SettingsCard>
+          <SettingsSwitch
+            label="새 모델을 자동 예비 후보로 사용"
+            hint="배정할 때마다 활성 공급자의 미등록 모델을 한도 지갑별로 하나씩 저장 순위 뒤에 추가합니다. 직접 편집한 순위는 각 작업에서 켤 수 있습니다."
+            value={values.autoFallbacks}
+            disabled={settings.saving}
+            onValueChange={(next) => void saveNext({ ...values, autoFallbacks: next })}
+          />
           <SettingsRow
             label="감지된 활성 프로바이더"
             hint={
@@ -1074,7 +1100,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
             <View style={styles.warningBanner}>
               <Text style={styles.warningText}>
                 {unavailableCandidateCount > 0
-                  ? `현재 순위표에 사용 불가한 후보가 ${unavailableCandidateCount}개 있습니다. `
+                  ? `저장 순위 ${unavailableCandidateCount}곳에 현재 사용할 수 없는 모델 ${unavailableModels.size}개가 있습니다. `
                   : ""}
                 {unusedReadyProviders.length > 0
                   ? `아직 순위표에 반영되지 않은 프로바이더(${unusedReadyProviders.map((p) => p.label).join(", ")})가 감지되었습니다. `

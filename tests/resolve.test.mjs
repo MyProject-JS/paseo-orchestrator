@@ -42,6 +42,8 @@ const requireCjs = Module.createRequire(import.meta.url);
 const contribute = requireCjs(path.join(outDir, "index.server.js")).default;
 const {
   DEFAULT_CATEGORIES,
+  catalogRpc,
+  orchestratorSettingsSchema,
   formatQuotaSummary,
   getActiveQuota,
   getShortModelName,
@@ -56,6 +58,7 @@ const {
 );
 const {
   inferCategoryArchetype,
+  getAutoFallbacks,
   inferVerification,
   isBlockedWorkerModel,
   recommendCategoryRankings,
@@ -72,6 +75,7 @@ const { judgeWorkerTurn } = requireCjs(path.join(outDir, "server", "worker-repor
 
 const baseSettings = () => ({
   enabled: true,
+  autoFallbacks: true,
   delegationMode: "active",
   autoCircuitBreaker: true,
   applyToAllWorkspaces: false,
@@ -1086,6 +1090,55 @@ test("22. 자동 모델 추천은 성향(quality/economy)·단일 프로바이�
   assert.equal(customResult.recommendations[1].candidates[0].model, "qwen-3-mini-fast");
 });
 
+test("자동 예비 후보는 기존 기본 순위에만 기본 적용하며 직접 고친 순위와 빈 작업을 보존한다", () => {
+  const git = DEFAULT_CATEGORIES.find((cat) => cat.id === "git");
+  const edited = { ...git, candidates: git.candidates.slice(0, 1) };
+  const custom = { ...git, id: "custom-x" };
+  const old = { categories: [edited, custom] };
+  const migrated = migrateOrchestratorSettings(old, 6);
+  assert.equal(migrated.autoFallbacks, true);
+  assert.deepEqual(migrated.categories, old.categories);
+  assert.deepEqual(getAutoFallbacks(FULL_HOST_PROVIDERS, migrated.categories), {});
+  const defaults = orchestratorSettingsSchema.parse({});
+  assert.equal(defaults.autoFallbacks, true);
+  const extras = getAutoFallbacks(FULL_HOST_PROVIDERS, defaults.categories);
+  assert.equal(extras.git.length, 3);
+  for (const category of defaults.categories) {
+    const chain = [...category.candidates, ...extras[category.id]];
+    assert.equal(new Set(chain.map((c) => `${c.provider}/${c.model}`)).size, chain.length);
+  }
+  const manual = getAutoFallbacks(FULL_HOST_PROVIDERS, [
+    { ...git, autoFallbacks: false },
+    { ...custom, autoFallbacks: true },
+    { ...edited, id: "empty", candidates: [], autoFallbacks: true },
+  ]);
+  assert.deepEqual(Object.keys(manual), ["custom-x"]);
+  assert.ok(manual["custom-x"].length > 0);
+  assert.deepEqual(getAutoFallbacks([], [git]), {});
+});
+
+test("자동 예비 후보는 별도 공급자를 구분하고 비활성·선택 불가·구버전·차단 모델을 제외한다", () => {
+  const git = DEFAULT_CATEGORIES.find((cat) => cat.id === "git");
+  const entry = (provider, models) => ({
+    provider, status: "ready", enabled: true, models: models.map((id) => ({ id, label: id })),
+  });
+  const host = [
+    entry("local-a", ["future-1", "future-2", "future-2"]),
+    entry("local-b", ["vendor/model"]),
+    { ...entry("disabled", ["x"]), enabled: false },
+    { ...entry("waiting", ["y"]), status: "loading" },
+    { ...entry("hidden", []), models: [{ id: "z", label: "z", isSelectable: false }] },
+    { ...entry("old", []), models: [{ id: "old", label: "old", legacy: true }] },
+    entry("antigravity", ["gemini-helium", "gemini-4-hydrogen", "claude-opus-5-5", "orchestrator"]),
+  ];
+  const extras = getAutoFallbacks(host, [git]).git;
+  assert.deepEqual(extras.map((c) => c.model).sort(), ["future-2", "gemini-4-hydrogen", "vendor/model"]);
+  assert.deepEqual(getAutoFallbacks([...host].reverse(), [git]).git, extras);
+  const rec = recommendCategoryRankings({ providers: host.slice(0, 2), categories: [git] });
+  assert.equal(rec.distinctPoolCount, 2);
+  assert.equal(rec.recommendations[0].candidates.length, 2);
+});
+
 test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 집계가 정상 동작한다", async () => {
   const rpcHandlers = new Map();
   const hooks = new Map();
@@ -1193,6 +1246,57 @@ test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 �
     assert.match(one.text, /gpt-6\.3-astra/);
     assert.doesNotMatch(one.text, /blender-3d/);
     assert.equal((await rankings.execute({ category: "없는 작업" }, context)).isError, true);
+
+    // 설정 창을 열지 않고도 새 공급자 / 기존 공급자의 새 모델을 다음 배정에 반영합니다.
+    const resolveGit = async (extra = {}) =>
+      (await resolveTool.execute({ category: "git", taskSummary: "검사", ...extra }, context)).structuredContent;
+    const original = structuredClone(mockSettings.categories);
+    let entries = [];
+    mockPaseo.providers.snapshot = async () => ({ entries });
+    mockPaseo.agents.ref = () => ({ refresh: async () => null });
+    mockPaseo.workspaces = { list: async () => ({ entries: [] }) };
+    assert.equal((await resolveGit()).code, "all_candidates_unavailable");
+    const provider = (id, model) => ({
+      provider: id, enabled: true, status: "ready", modes: [{ id: "agent", isUnattended: true }],
+      models: [{ id: model, label: model, thinkingOptions: [{ id: "low", label: "Low" }] }],
+    });
+    entries = [provider("new-ai", "model-a")];
+    const added = await resolveGit();
+    assert.equal(added.createAgentArgs.provider, "new-ai/model-a");
+    assert.deepEqual(added.createAgentArgs.settings, { modeId: "agent", thinkingOptionId: "low" });
+    assert.equal(added.rank, 4);
+    assert.match(added.warnings.join(), /자동으로 보충/);
+    assert.equal((await resolveGit({ retryOf: added.routeId })).code, "all_candidates_unavailable");
+    entries = [provider("antigravity", "gemini-4-hydrogen")];
+    assert.equal((await resolveGit()).createAgentArgs.provider, "antigravity/gemini-4-hydrogen");
+    const detail = await rankings.execute({ category: "git" }, context);
+    assert.match(detail.text, /자동 예비.*gemini-4-hydrogen/);
+    assert.match(detail.text, /gemini-helium \(사용 불가\)/);
+    assert.match((await rankings.execute({}, context)).text, /자동 예비.*gemini-4-hydrogen/);
+    assert.doesNotMatch(detail.text, /new-ai/);
+    entries[0].models.push({ id: "gemini-helium", label: "Helium" });
+    const catalog = catalogRpc.output.parse(await rpcHandlers.get("orchestrator.catalog")({}, context));
+    assert.deepEqual(catalog.autoFallbacks.git.map((c) => c.model), ["gemini-4-hydrogen"]);
+    assert.ok(catalog.unavailableModels.includes("antigravity/gemini-4-neon"));
+    assert.ok(!catalog.unavailableModels.includes("antigravity/gemini-helium"));
+    assert.equal((await resolveGit()).rank, 1);
+    assert.equal((await resolveGit({ failedQuotaPools: ["gemini"] })).code, "all_candidates_unavailable");
+    entries[0].models[1].isSelectable = false;
+    assert.equal((await resolveGit()).rank, 4);
+    entries[0].models[0].isSelectable = false;
+    assert.equal((await resolveGit()).code, "all_candidates_unavailable");
+    entries = [provider("new-ai", "model-a"), provider("second-ai", "model-b")];
+    mockPaseo.providers.listUsage = async () => ({
+      fetchedAt: "2026-12-31T00:00:00Z",
+      providers: ["second-ai", "new-ai"].map((providerId) => ({
+        providerId, status: "available",
+        windows: [{ id: "weekly", label: "Weekly", remainingPct: providerId === "new-ai" ? 0 : 50 }],
+      })),
+    });
+    assert.equal((await resolveGit()).createAgentArgs.provider, "second-ai/model-b");
+    mockSettings.autoFallbacks = false;
+    assert.equal((await resolveGit()).code, "all_candidates_unavailable");
+    assert.deepEqual(mockSettings.categories, original);
   } finally {
     cleanup();
   }
@@ -1327,7 +1431,8 @@ test("29. 워커 세션에 도구를 붙이고, retryOf와 작성자 추적이 �
   const savedEnv = { ...process.env };
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: "" });
 
-  const settings = baseSettings();
+  // 자동 예비 후보를 끄면 저장된 4순위에서 재시도가 끝나야 합니다.
+  const settings = { ...baseSettings(), autoFallbacks: false };
   let settingsListener;
   const hooks = new Map();
   const rpcs = new Map();
@@ -1994,7 +2099,11 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
     };
     const refused = await delegate({ category: "git" });
     assert.equal(refused.isError, true);
-    assert.equal(refused.text.match(/^- \S+: 429 too many requests$/gm).length, 3);
+    // 저장 3개 + Claude·Gemini·Codex 예비 각 1개. 거부될 때마다 예비 후보가 늘면 안 됩니다.
+    const attempted = [...refused.text.matchAll(/^- (\S+): 429 too many requests$/gm)].map((m) => m[1]);
+    assert.equal(attempted.length, 6);
+    assert.equal(new Set(attempted).size, 6);
+    assert.ok(attempted.some((key) => key.startsWith("codex/")));
     assert.doesNotMatch(refused.text, /쿼터 풀/);
 
     // create_agent로 만든 작업자는 완료로 잘못 알려진 오류만 바로잡고, Studio 작업자는 건드리지 않습니다.
