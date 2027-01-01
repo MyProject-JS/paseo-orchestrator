@@ -15,6 +15,7 @@ import {
   inferQuotaPool,
   isOrchestratorActiveForWorkspace,
   orchestratorSettings,
+  rankCandidates,
   resetHealthRpc,
   type OrchestraTimelineData,
   type OrchestratorCategory,
@@ -923,19 +924,17 @@ export default function contribute(server: PluginServerContext) {
             ? [`자동 예비 후보(작업별 순서는 개별 조회): ${[...automaticModels].join(", ")}`]
             : []),
           ...categories.map((cat) => {
-            const chain = cat.candidates
-              .map((c, idx) => {
-                const missing = unavailableReason(providerMap, providerSnapshotFailed, c);
-                return `${idx + 1}. ${c.provider}/${c.model}${missing ? " (사용 불가)" : ""}`;
+            const extra = fallbacks[cat.id] ?? [];
+            const chain = rankCandidates(cat.candidates, input.category ? extra : [])
+              .map(({ rank, candidate, providerModel, automatic }) => {
+                const missing = unavailableReason(providerMap, providerSnapshotFailed, candidate);
+                return `${rank}. ${providerModel}${automatic ? " (자동 예비)" : ""}${missing ? " (사용 불가)" : ""}`;
               })
               .join(" → ");
             const gpuTag = cat.requiresLocalGpu ? " [GPU 동시 1건]" : "";
             const toolTag =
               cat.toolServers.length > 0 ? ` [도구: ${cat.toolServers.join(", ")}]` : "";
-            const extra = fallbacks[cat.id] ?? [];
-            const automatic = !extra.length ? "" : input.category
-              ? ` · 자동 예비: ${extra.map((c) => `${c.provider}/${c.model}`).join(" → ")}`
-              : ` · 자동 예비 ${extra.length}개`;
+            const automatic = !input.category && extra.length ? ` · 자동 예비 ${extra.length}개` : "";
             return `- ${cat.id} (${cat.label})${gpuTag}${toolTag}: ${chain || "(후보 없음)"}${automatic}`;
           }),
           "",

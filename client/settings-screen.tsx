@@ -24,6 +24,7 @@ import {
   inferQuotaPool,
   orchestratorSettings,
   quotaKey,
+  rankCandidates,
   resetHealthRpc,
   resolveUnattendedModeId,
   usesAutoFallbacks,
@@ -343,12 +344,16 @@ export function OrchestratorSettingsScreen({ theme, layout, host }: PluginSurfac
       .filter((m) => readyProviderIds.has(m.provider))
       .map((m) => `${m.provider}/${m.model}`),
   );
-  const usedProviderIds = new Set(
-    values.categories.flatMap((c) =>
-      [...c.candidates, ...(catalog?.autoFallbacks[c.id] ?? [])].map((cand) => cand.provider),
-    ),
-  );
-  const unusedReadyProviders = readyProviders.filter((p) => !usedProviderIds.has(p.provider));
+  const rankings = new Map(values.categories.map((cat) => [
+    cat.id, rankCandidates(cat.candidates, catalog?.autoFallbacks[cat.id]),
+  ]));
+  const providerCounts = new Map<string, number>();
+  for (const entries of rankings.values()) {
+    for (const provider of new Set(entries.map(({ candidate }) => candidate.provider))) {
+      providerCounts.set(provider, (providerCounts.get(provider) ?? 0) + 1);
+    }
+  }
+  const unusedReadyProviders = readyProviders.filter((p) => !providerCounts.has(p.provider));
   const unavailableModels = new Set(catalog?.unavailableModels);
   const unavailableCandidateCount = values.categories.reduce(
     (sum, cat) => sum + cat.candidates.filter((c) => unavailableModels.has(`${c.provider}/${c.model}`)).length,
@@ -674,22 +679,16 @@ export function OrchestratorSettingsScreen({ theme, layout, host }: PluginSurfac
     }
   };
 
-  const providerCounts = new Map<string, number>();
-  for (const category of values.categories) {
-    for (const provider of new Set(category.candidates.map((c) => c.provider))) {
-      providerCounts.set(provider, (providerCounts.get(provider) ?? 0) + 1);
-    }
-  }
-
-  // 접힌 상태에서는 이름과 순위 요약만, 펼치면 기존 편집 영역을 보여줍니다.
+  // 접힌 상태에서도 실제 배정에 쓰이는 자동 후보까지 모두 표시합니다.
   const renderCategory = (category: OrchestratorCategory) => {
     const isOpen = openCategoryId === category.id;
-    const extra = catalog?.autoFallbacks[category.id] ?? [];
+    const entries = rankings.get(category.id)!;
+    const extra = entries.filter((entry) => entry.automatic);
     const distinctPools = new Set(
-      [...category.candidates, ...extra].map((c) =>
+      entries.map(({ candidate: c }) =>
         quotaKey(inferQuotaPool(c.provider, c.model, c.quotaPool), c.provider)),
     );
-    const singlePoolWarning = category.candidates.length >= 2 && distinctPools.size === 1;
+    const singlePoolWarning = entries.length >= 2 && distinctPools.size === 1;
     const isConfirmingDelete = confirmDeleteId === category.id;
     const registeredTools = catalog?.toolServers.map((tool) => tool.name) ?? [];
     const toolNames = [...new Set([...registeredTools, ...category.toolServers])];
@@ -705,17 +704,16 @@ export function OrchestratorSettingsScreen({ theme, layout, host }: PluginSurfac
           }}
         />
         <View style={styles.ranking}>
-          {category.candidates.length === 0 && <Text style={styles.poolCaption}>후보 없음</Text>}
-          {category.candidates.map((c, i) => {
-            const missing = unavailableModels.has(`${c.provider}/${c.model}`);
+          {entries.length === 0 && <Text style={styles.poolCaption}>후보 없음</Text>}
+          {entries.map(({ candidate, providerModel, rank, automatic }) => {
+            const missing = unavailableModels.has(providerModel);
             return (
-              <Text key={i} style={missing ? styles.warningText : styles.chipText}>
-                <Text style={styles.rankBadge}>{i + 1}순위 </Text>
-                {getShortModelName(c.model)}{missing ? " (사용 불가)" : ""}
+              <Text key={rank} style={missing ? styles.warningText : automatic ? styles.poolCaption : styles.chipText}>
+                <Text style={styles.rankBadge}>{rank}순위 </Text>
+                {getShortModelName(candidate.model)}{automatic ? " (자동)" : ""}{missing ? " (사용 불가)" : ""}
               </Text>
             );
           })}
-          {extra.length > 0 && <Text style={styles.poolCaption}>자동 예비 {extra.length}개</Text>}
         </View>
         {isOpen ? (
           <View style={styles.categoryDetail}>
@@ -900,7 +898,7 @@ export function OrchestratorSettingsScreen({ theme, layout, host }: PluginSurfac
               hint={!values.autoFallbacks
                 ? "모델 자동 추천에서 전체 스위치를 먼저 켜세요."
                 : extra.length
-                  ? extra.map((c) => `${formatCandidateLabel(c)} (${c.provider})`).join(" → ")
+                  ? extra.map(({ rank, candidate }) => `${rank}순위 ${formatCandidateLabel(candidate)} (${candidate.provider})`).join(" → ")
                   : usesAutoFallbacks(category)
                     ? "현재 추가할 예비 후보가 없습니다."
                     : "저장한 순위의 모델만 사용합니다."}
@@ -993,12 +991,15 @@ export function OrchestratorSettingsScreen({ theme, layout, host }: PluginSurfac
       >
         <SettingsCard>
           <View style={styles.quotaGrid}>
-            <Text style={styles.quotaTitle}>{host.label} · 저장된 작업 {values.categories.length}개</Text>
+            <Text style={styles.quotaTitle}>{host.label} · 작업 {values.categories.length}개</Text>
             <Text style={styles.statusText}>
               {[...providerCounts].map(([provider, count]) => {
                 const name = catalog?.providers.find((p) => p.provider === provider)?.label ?? provider;
                 return `${provider === "codex" ? "GPT (Codex)" : name} ${count}개`;
               }).join("  ·  ") || "등록된 후보가 없습니다."}
+            </Text>
+            <Text style={styles.poolCaption}>
+              {catalogQuery.isLoading ? "자동 후보를 확인하고 있습니다…" : "자동 후보를 포함한 작업 수입니다. 같은 공급자는 작업마다 한 번만 셉니다."}
             </Text>
             {catalogQuery.isError && <Text style={styles.errorText}>최신 모델 목록을 읽지 못했습니다.</Text>}
           </View>

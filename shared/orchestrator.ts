@@ -34,6 +34,22 @@ export const candidateSchema = z.object({
 });
 export type OrchestratorCandidate = z.infer<typeof candidateSchema>;
 
+/** 배정과 화면에서 같은 번호를 사용합니다. 자동 후보는 저장 순위를 건드리지 않습니다. */
+export function rankCandidates(
+  saved: readonly OrchestratorCandidate[],
+  automatic: readonly OrchestratorCandidate[] = [],
+) {
+  return saved.concat(automatic).map((raw, index) => {
+    const candidate = { ...raw, provider: raw.provider.trim(), model: raw.model.trim() };
+    return {
+      candidate,
+      rank: index + 1,
+      automatic: index >= saved.length,
+      providerModel: `${candidate.provider}/${candidate.model}`,
+    };
+  });
+}
+
 /**
  * 메인 에이전트의 위임 방식.
  * - "active": 메인 모델이 요청마다 직접 할 일과 맡길 일을 스스로 판단합니다.

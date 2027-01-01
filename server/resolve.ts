@@ -2,6 +2,7 @@ import {
   getActiveQuota,
   inferQuotaPool,
   quotaKey,
+  rankCandidates,
   type OrchestratorCandidate,
   type OrchestratorCategory,
   type OrchestratorSettingsValues,
@@ -422,17 +423,9 @@ export function resolveCandidateForCategory(input: ResolveRouteInput): ResolveRo
   const authorVendors = new Set(
     category.crossVendorReview ? (input.authorModels ?? []).map(vendorOf) : [],
   );
-  const candidates = category.candidates.concat(input.autoFallbacks ?? []);
-  const trimmedCandidates = candidates.map((candidate) => ({
-    ...candidate,
-    provider: candidate.provider.trim(),
-    model: candidate.model.trim(),
-  }));
-  const rankedCandidates = trimmedCandidates.map((candidate, index) => ({
-    candidate,
-    rank: index + 1,
-    providerModel: `${candidate.provider}/${candidate.model}`,
-    sameVendor: authorVendors.has(inferVendor(candidate.provider, candidate.model)),
+  const rankedCandidates = rankCandidates(category.candidates, input.autoFallbacks).map((entry) => ({
+    ...entry,
+    sameVendor: authorVendors.has(inferVendor(entry.candidate.provider, entry.candidate.model)),
   }));
   // 작성자와 같은 회사 모델은 빼지 않고 맨 뒤로 보내, 다른 후보가 없을 때만 씁니다.
   const orderedCandidates = [

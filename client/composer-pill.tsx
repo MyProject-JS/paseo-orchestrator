@@ -12,6 +12,7 @@ import {
   groupCategories,
   isOrchestratorActiveForWorkspace,
   orchestratorSettings,
+  rankCandidates,
 } from "../shared/orchestrator";
 
 /**
@@ -246,15 +247,12 @@ function OrchestratorPopover({
                   {cat.requiresLocalGpu ? " (GPU 1건)" : ""}
                 </Text>
                 <Text style={styles.chain}>
-                  {cat.candidates
-                    .map((c, i) => {
-                      const missing = unavailableModels.has(`${c.provider}/${c.model}`);
-                      return `${i + 1}. ${getShortModelName(c.model)}${missing ? " (사용 불가)" : ""}`;
+                  {rankCandidates(cat.candidates, catalog?.autoFallbacks[cat.id])
+                    .map(({ candidate, rank, providerModel, automatic }) => {
+                      const missing = unavailableModels.has(providerModel);
+                      return `${rank}. ${getShortModelName(candidate.model)}${automatic ? " (자동)" : ""}${missing ? " (사용 불가)" : ""}`;
                     })
                     .join(" → ") || "후보 없음"}
-                  {catalog?.autoFallbacks[cat.id]?.length
-                    ? `\n자동 예비 · ${catalog.autoFallbacks[cat.id]!.map((c) => getShortModelName(c.model)).join(" → ")}`
-                    : ""}
                 </Text>
               </View>
             ))}

@@ -44,6 +44,7 @@ const {
   DEFAULT_CATEGORIES,
   catalogRpc,
   orchestratorSettingsSchema,
+  rankCandidates,
   formatQuotaSummary,
   getActiveQuota,
   getShortModelName,
@@ -1143,6 +1144,31 @@ test("자동 예비 후보는 별도 공급자를 구분하고 비활성·선택
   assert.equal(rec.recommendations[0].candidates.length, 2);
 });
 
+test("화면의 자동 순위는 공급자가 연결되거나 빠질 때 배정 번호와 함께 바뀐다", () => {
+  const git = DEFAULT_CATEGORIES.find((c) => c.id === "git");
+  const saved = structuredClone(git.candidates);
+  const host = FULL_HOST_PROVIDERS.filter((p) => p.provider === "codex");
+  const incoming = { provider: "fresh", enabled: true, status: "ready", models: [{ id: "fresh-pro", label: "Fresh Pro" }] };
+  for (const providers of [host, [...host, incoming], host]) {
+    const extras = getAutoFallbacks(providers, [git]).git;
+    const rows = rankCandidates(git.candidates, extras);
+    assert.equal(rows.length, saved.length + providers.length);
+    assert.equal(rows.some((row) => row.providerModel === "fresh/fresh-pro"), providers.includes(incoming));
+    assert.deepEqual(rows.filter((row) => !row.automatic).map((row) => row.candidate), saved);
+    for (const row of rows.filter((row) => row.automatic)) {
+      const picked = route("git", {
+        autoFallbacks: extras,
+        providerMap: { [row.candidate.provider]: { enabled: true, status: "ready" } },
+        excludeCandidates: saved.map((c) => `${c.provider}/${c.model}`),
+      });
+      assert.equal(picked.rank, row.rank);
+      assert.equal(picked.createAgentArgs.provider, row.providerModel);
+    }
+  }
+  assert.deepEqual(git.candidates, saved);
+  assert.equal(rankCandidates(saved).length, saved.length);
+});
+
 test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 집계가 정상 동작한다", async () => {
   const rpcHandlers = new Map();
   const hooks = new Map();
@@ -1274,7 +1300,7 @@ test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 �
     entries = [provider("antigravity", "gemini-4-hydrogen")];
     assert.equal((await resolveGit()).createAgentArgs.provider, "antigravity/gemini-4-hydrogen");
     const detail = await rankings.execute({ category: "git" }, context);
-    assert.match(detail.text, /자동 예비.*gemini-4-hydrogen/);
+    assert.match(detail.text, /5\. antigravity\/gemini-4-hydrogen \(자동 예비\)/);
     assert.match(detail.text, /gemini-helium \(사용 불가\)/);
     assert.match((await rankings.execute({}, context)).text, /자동 예비.*gemini-4-hydrogen/);
     assert.doesNotMatch(detail.text, /new-ai/);
