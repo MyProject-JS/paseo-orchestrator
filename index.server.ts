@@ -489,6 +489,7 @@ export default function contribute(server: PluginServerContext) {
 
     const toolServers = [...toolRegistry].map(([name, { owners }]) => ({ name, owners }));
     return {
+      settingsRevision: current.revision,
       providers,
       models,
       autoFallbacks: liveFallbacks(rankProviders, values),

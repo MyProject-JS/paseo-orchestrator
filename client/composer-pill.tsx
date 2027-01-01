@@ -19,11 +19,12 @@ import {
  */
 function OrchestratorPopover({
   theme,
+  host,
   workspaceId,
   close,
 }: PluginComposerPillPopoverProps) {
   const settings = useSettings(orchestratorSettings);
-  const catalog = useCatalog(settings.status === "ready" ? settings.revision : undefined).data;
+  const catalog = useCatalog(host.id, settings).data;
   const unavailableModels = new Set(catalog?.unavailableModels);
   const toast = useToast();
 

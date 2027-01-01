@@ -103,6 +103,9 @@ const CATALOG = {
   },
   codex: {
     "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-6.1-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-6-luna": ["low", "medium", "high", "xhigh", "max"],
   },
 };
 
@@ -456,6 +459,7 @@ test("12. 모든 카테고리의 1·2순위가 서로 다른 지갑이고, 모�
   for (const category of DEFAULT_CATEGORIES) {
     assert.ok(category.group, `${category.id}: 분류 없음`);
     assert.ok(category.candidates.length >= 2, `${category.id}: 2순위 없음`);
+    assert.ok(category.candidates.slice(0, 3).some((c) => c.provider === "codex"), category.id);
     const pools = category.candidates.map((c) => inferQuotaPool(c.provider, c.model, c.quotaPool));
     assert.equal(new Set(pools).size, pools.length, `${category.id}: 지갑이 겹침 ${pools}`);
     for (const c of category.candidates) {
@@ -746,7 +750,7 @@ test("잔여량이 낮은 예비 후보를 선택하면 건너뛴 목록에는 �
     failedQuotaPools: ["claude", "antigravity-3p"],
   });
   assert.equal(result.rank, 1);
-  assert.deepEqual(result.skipped.map((entry) => entry.rank), [2, 3]);
+  assert.deepEqual(result.skipped.map((entry) => entry.rank), [2, 3, 4]);
   assert.match(result.fallbackReason, /5\.0%/);
 });
 
@@ -1264,7 +1268,7 @@ test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 �
     const added = await resolveGit();
     assert.equal(added.createAgentArgs.provider, "new-ai/model-a");
     assert.deepEqual(added.createAgentArgs.settings, { modeId: "agent", thinkingOptionId: "low" });
-    assert.equal(added.rank, 4);
+    assert.equal(added.rank, 5);
     assert.match(added.warnings.join(), /자동으로 보충/);
     assert.equal((await resolveGit({ retryOf: added.routeId })).code, "all_candidates_unavailable");
     entries = [provider("antigravity", "gemini-4-hydrogen")];
@@ -1276,13 +1280,14 @@ test("23. 서버 플러그인 RPC(catalog·autoRank)와 GPU 페이지네이션 �
     assert.doesNotMatch(detail.text, /new-ai/);
     entries[0].models.push({ id: "gemini-helium", label: "Helium" });
     const catalog = catalogRpc.output.parse(await rpcHandlers.get("orchestrator.catalog")({}, context));
+    assert.equal(catalog.settingsRevision, "rev-1");
     assert.deepEqual(catalog.autoFallbacks.git.map((c) => c.model), ["gemini-4-hydrogen"]);
     assert.ok(catalog.unavailableModels.includes("antigravity/gemini-4-neon"));
     assert.ok(!catalog.unavailableModels.includes("antigravity/gemini-helium"));
     assert.equal((await resolveGit()).rank, 1);
     assert.equal((await resolveGit({ failedQuotaPools: ["gemini"] })).code, "all_candidates_unavailable");
     entries[0].models[1].isSelectable = false;
-    assert.equal((await resolveGit()).rank, 4);
+    assert.equal((await resolveGit()).rank, 5);
     entries[0].models[0].isSelectable = false;
     assert.equal((await resolveGit()).code, "all_candidates_unavailable");
     entries = [provider("new-ai", "model-a"), provider("second-ai", "model-b")];
@@ -1553,10 +1558,16 @@ test("29. 워커 세션에 도구를 붙이고, retryOf와 작성자 추적이 �
       provider: "antigravity",
       capabilities: { tools: true, appendSystemPrompt: true, mcpServers: false },
     });
-    const skipped = await call({
+    const viaCodex = await call({
       category: "blender-3d",
       retryOf: gpuRetry.structuredContent.routeId,
     }, "tools");
+    assert.equal(provider(viaCodex), "codex/gpt-6.1-terra");
+    const skipped = await call({
+      category: "blender-3d",
+      retryOf: viaCodex.structuredContent.routeId,
+    }, "tools");
+    assert.equal(skipped.structuredContent.code, "all_candidates_unavailable");
     assert.match(JSON.stringify(skipped.structuredContent.skipped), /붙일 수 없음/);
 
     // 화면 작업을 맡긴 적이 있으면 작성자를 추측하지 않고 되묻습니다.
@@ -1767,7 +1778,7 @@ test("33. 다른 플러그인도 배정 연결로 같은 한도·최근 실패·
       { model: "claude/claude-opus-5-6", error: "connection timeout" },
     ];
     const gpu = await route("blender-3d", { failures, excludeCandidates: failures.map((entry) => entry.model) });
-    assert.equal(model(gpu), "antigravity/claude-sonnet-5-5");
+    assert.equal(model(gpu), "codex/gpt-6.1-terra");
 
     // 앞에서 예약한 GPU 자리를 돌려주어야 다음 작업이 시작됩니다.
     assert.equal((await route("image-generate")).status, "busy");
@@ -2099,10 +2110,10 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
     };
     const refused = await delegate({ category: "git" });
     assert.equal(refused.isError, true);
-    // 저장 3개 + Claude·Gemini·Codex 예비 각 1개. 거부될 때마다 예비 후보가 늘면 안 됩니다.
+    // 저장 4개 + Claude·Gemini·Codex 예비 각 1개. 거부될 때마다 예비 후보가 늘면 안 됩니다.
     const attempted = [...refused.text.matchAll(/^- (\S+): 429 too many requests$/gm)].map((m) => m[1]);
-    assert.equal(attempted.length, 6);
-    assert.equal(new Set(attempted).size, 6);
+    assert.equal(attempted.length, 7);
+    assert.equal(new Set(attempted).size, 7);
     assert.ok(attempted.some((key) => key.startsWith("codex/")));
     assert.doesNotMatch(refused.text, /쿼터 풀/);
 
@@ -2181,9 +2192,10 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
   }
 });
 
-test("37. v6은 기본 순위를 그대로 쓰던 작업만 새 순위로 옮긴다", () => {
+test("37. v5~v7에서 기본 순위만 GPT가 포함된 순위로 옮긴다", () => {
   const pick = (id) => DEFAULT_CATEGORIES.find((c) => c.id === id);
-  const [helium, haiku, sonnet] = pick("git").candidates;
+  const [helium, haiku, luna, sonnet] = pick("git").candidates;
+  assert.equal(luna.model, "gpt-6-luna");
   assert.equal(helium.model, "gemini-helium");
   const oldGit = { ...pick("git"), candidates: [haiku, helium, sonnet] };
   const customFiles = { ...pick("file-ops"), candidates: [haiku, sonnet] };
@@ -2199,6 +2211,14 @@ test("37. v6은 기본 순위를 그대로 쓰던 작업만 새 순위로 옮긴
   assert.deepEqual(keptPool.candidates, customPool.candidates);
   // 새 순위를 받은 뒤 사용자가 되돌린 값은 다시 바꾸지 않습니다.
   assert.deepEqual(migrateOrchestratorSettings(v5, 6).categories[0].candidates, oldGit.candidates);
+  const legacy = DEFAULT_CATEGORIES.map((cat) =>
+    ["coding", "debug", "code-review"].includes(cat.id) ? cat : withoutCodex(cat.id));
+  for (const version of [6, 7]) {
+    const old = { ...baseSettings(), categories: legacy };
+    assert.deepEqual(migrateOrchestratorSettings(old, version).categories, DEFAULT_CATEGORIES);
+    const pinned = { ...legacy[0], autoFallbacks: false };
+    assert.deepEqual(migrateOrchestratorSettings({ categories: [pinned] }, version).categories, [pinned]);
+  }
 });
 
 test("38. 배정이 같은 모델만 되풀이해도 생성 시도를 멈춘다", async () => {

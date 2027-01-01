@@ -171,7 +171,7 @@ const DEV = "개발";
 const VISUAL = "이미지·영상·3D";
 
 /**
- * 최초 설치 시 제공되는 기본 작업 카테고리·순위 프리셋.
+ * v6~v7 기본 순위. 이전 설정에서 사용자가 바꾼 순위를 식별할 때에도 사용합니다.
  *
  * 순위 원칙(2026-12-28 웹 검색·동일 high 벤치마크·antigravity.google/docs/models.md 반영)
  * - 모든 모델 권한 모드는 무인 실행 모드(Claude: bypassPermissions, Antigravity: full-access)로 통일합니다.
@@ -190,7 +190,7 @@ const VISUAL = "이미지·영상·3D";
  * - 별칭은 카테고리끼리 겹치면 안 됩니다(겹치면 "모호함"으로 거부됨, tests에서 검사).
  * - 설명에 "이미지"가 들어가면 워커 지시문에 이미지 작업 원칙이 붙습니다(server/resolve.ts).
  */
-export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
+const V6_CATEGORIES: OrchestratorCategory[] = [
   // ── 사소한 작업: 빠르고 한도를 거의 안 쓰는 모델
   preset({
     group: SMALL,
@@ -456,6 +456,20 @@ export const DEFAULT_CATEGORIES: OrchestratorCategory[] = [
   }),
 ];
 
+/** 기존 공급자 간 순서는 유지하고, 모든 기본 작업에 Codex 지갑을 포함합니다. */
+export const DEFAULT_CATEGORIES: OrchestratorCategory[] = V6_CATEGORIES.map((category) => {
+  const { id, candidates } = category;
+  if (candidates.some((c) => c.provider === "codex")) return category;
+  const fast = ["git", "file-ops", "run-check", "summary"].includes(id);
+  const visual = ["image-vision", "image-read", "image-edit", "image-generate", "animation", "blender-3d"].includes(id);
+  const general = ["quick-edit", "code-explore", "translate", "documents", "search"].includes(id);
+  const model = fast ? "gpt-6-luna" : visual ? "gpt-6.1-terra" : general ? "gpt-6.2-sol" : "gpt-6.3-astra";
+  const first = ["quick-edit", "code-explore", "image-read"].includes(id);
+  const ranked = [...candidates];
+  ranked.splice(first ? 0 : 2, 0, codex(model, fast ? "low" : first ? "medium" : "high"));
+  return { ...category, candidates: ranked };
+});
+
 /** 호스트 전역에 영구 저장되는 오케스트레이터 설정 문서 스키마. */
 export const orchestratorSettingsSchema = z.object({
   enabled: z.boolean().default(true),
@@ -499,8 +513,11 @@ const V5_CHAINS: Readonly<Record<string, OrchestratorCandidate[]>> = {
 };
 
 /** 기본 순위를 그대로 쓰던 작업만 새 기본 순위로 옮기고, 사용자가 고친 순위는 건드리지 않습니다. */
-function withV6Ranking(category: OrchestratorCategory): OrchestratorCategory {
-  const previous = V5_CHAINS[category.id];
+function withCurrentRanking(category: OrchestratorCategory, fromVersion: number): OrchestratorCategory {
+  if (category.autoFallbacks === false) return category;
+  const oldDefault = V6_CATEGORIES.find((c) => c.id === category.id);
+  if (!oldDefault) return category;
+  const previous = fromVersion <= 5 ? V5_CHAINS[category.id] ?? oldDefault.candidates : oldDefault.candidates;
   const preset = DEFAULT_CATEGORIES.find((c) => c.id === category.id);
   return previous && preset && chainKey(previous) === chainKey(category.candidates)
     ? { ...category, candidates: preset.candidates }
@@ -528,8 +545,8 @@ export function migrateOrchestratorSettings(
   if (fromVersion <= 4) {
     migrated = { ...migrated, categories: migrated.categories.map(withHarnessDefaults) };
   }
-  return fromVersion <= 5
-    ? { ...migrated, categories: migrated.categories.map(withV6Ranking) }
+  return fromVersion < 8
+    ? { ...migrated, categories: migrated.categories.map((c) => withCurrentRanking(c, fromVersion)) }
     : migrated;
 }
 
@@ -618,7 +635,7 @@ function migrateToV3(
 export const orchestratorSettings = defineSettings({
   id: "orchestrator",
   scope: "host",
-  version: 7,
+  version: 8,
   schema: orchestratorSettingsSchema,
   migrate: migrateOrchestratorSettings,
 });
@@ -876,6 +893,7 @@ export const catalogRpc = defineRpc({
   name: "orchestrator.catalog",
   input: z.object({}),
   output: z.object({
+    settingsRevision: z.string().optional(),
     providers: z.array(catalogProviderInfoSchema),
     models: z.array(catalogModelOptionSchema),
     autoFallbacks: z.record(z.string(), z.array(candidateSchema)),

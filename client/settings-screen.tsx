@@ -85,7 +85,7 @@ interface AutoRankPreviewState {
  * Settings → Plugins → Orchestrator 설정 화면.
  * 모든 스타일은 theme.colors와 theme.fontSize 토큰을 사용해 라이트/다크/모바일을 지원합니다.
  */
-export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
+export function OrchestratorSettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
   const settings = useSettings(orchestratorSettings);
   const fetchAutoRank = useRpc(autoRankRpc);
   const resetHealth = useRpc(resetHealthRpc);
@@ -109,7 +109,7 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
   // 카테고리는 한 번에 하나만 펼칩니다.
   const [openCategoryId, setOpenCategoryId] = useState<string | null>(null);
 
-  const catalogQuery = useCatalog(settings.status === "ready" ? settings.revision : undefined);
+  const catalogQuery = useCatalog(host.id, settings);
 
   const baseFont = theme.fontSize?.base ?? 14;
   const smFont = theme.fontSize?.sm ?? 12;
@@ -142,6 +142,14 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
       },
       categoryDetail: {
         gap: 8,
+        paddingBottom: 12,
+      },
+      ranking: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        columnGap: 14,
+        rowGap: 5,
+        paddingHorizontal: 12,
         paddingBottom: 12,
       },
       detailActions: {
@@ -666,16 +674,12 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
     }
   };
 
-  const describeChain = (category: OrchestratorCategory) =>
-    category.candidates
-      .map((c, index) => {
-        const label =
-          catalog?.models.find((m) => m.provider === c.provider && m.model === c.model)?.label ??
-          c.model;
-        const missing = unavailableModels.has(`${c.provider}/${c.model}`);
-        return `${index + 1}순위 ${label}${missing ? " (사용 불가)" : ""}`;
-      })
-      .join(" → ") || "후보 없음";
+  const providerCounts = new Map<string, number>();
+  for (const category of values.categories) {
+    for (const provider of new Set(category.candidates.map((c) => c.provider))) {
+      providerCounts.set(provider, (providerCounts.get(provider) ?? 0) + 1);
+    }
+  }
 
   // 접힌 상태에서는 이름과 순위 요약만, 펼치면 기존 편집 영역을 보여줍니다.
   const renderCategory = (category: OrchestratorCategory) => {
@@ -694,13 +698,25 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
       <View key={category.id}>
         <SettingsAction
           label={category.requiresLocalGpu ? `${category.label} (GPU 1건)` : category.label}
-          hint={describeChain(category) + (extra.length ? ` · 자동 예비 ${extra.length}개` : "")}
           actionLabel={isOpen ? "접기" : "열기"}
           onPress={() => {
             setConfirmDeleteId(null);
             setOpenCategoryId(isOpen ? null : category.id);
           }}
         />
+        <View style={styles.ranking}>
+          {category.candidates.length === 0 && <Text style={styles.poolCaption}>후보 없음</Text>}
+          {category.candidates.map((c, i) => {
+            const missing = unavailableModels.has(`${c.provider}/${c.model}`);
+            return (
+              <Text key={i} style={missing ? styles.warningText : styles.chipText}>
+                <Text style={styles.rankBadge}>{i + 1}순위 </Text>
+                {getShortModelName(c.model)}{missing ? " (사용 불가)" : ""}
+              </Text>
+            );
+          })}
+          {extra.length > 0 && <Text style={styles.poolCaption}>자동 예비 {extra.length}개</Text>}
+        </View>
         {isOpen ? (
           <View style={styles.categoryDetail}>
             <SettingsRow
@@ -961,6 +977,33 @@ export function OrchestratorSettingsScreen({ theme, layout }: PluginSurfaceProps
       {settings.saveError ? (
         <Text style={styles.errorText}>저장 오류: {settings.saveError}</Text>
       ) : null}
+
+      <SettingsSection
+        title="작업별 모델 순위"
+        trailing={
+          <Pressable
+            accessibilityRole="button"
+            style={styles.chipButton}
+            disabled={settings.saving || catalogQuery.isFetching}
+            onPress={() => void catalogQuery.refetch()}
+          >
+            <Text style={styles.chipText}>{catalogQuery.isFetching ? "읽는 중…" : "새로 읽기"}</Text>
+          </Pressable>
+        }
+      >
+        <SettingsCard>
+          <View style={styles.quotaGrid}>
+            <Text style={styles.quotaTitle}>{host.label} · 저장된 작업 {values.categories.length}개</Text>
+            <Text style={styles.statusText}>
+              {[...providerCounts].map(([provider, count]) => {
+                const name = catalog?.providers.find((p) => p.provider === provider)?.label ?? provider;
+                return `${provider === "codex" ? "GPT (Codex)" : name} ${count}개`;
+              }).join("  ·  ") || "등록된 후보가 없습니다."}
+            </Text>
+            {catalogQuery.isError && <Text style={styles.errorText}>최신 모델 목록을 읽지 못했습니다.</Text>}
+          </View>
+        </SettingsCard>
+      </SettingsSection>
 
       <SettingsSection title="기본 동작 설정">
         <SettingsCard>
