@@ -279,6 +279,12 @@ export function buildCategoryRules(
       "- 파일 정리 원칙: 지우기와 덮어쓰기는 지시문에 적힌 파일만 하세요. 대상이 애매하면 건드리지 말고 목록으로 보고하세요.",
     );
   }
+  if (category.id === "auto-pcb") {
+    lines.push("- PCB는 설계 도구에서 수행한 ERC·DRC 검사와 남은 오류를 보고하세요. 검사를 실행할 수 없으면 미실시라고 적으세요.");
+  }
+  if (category.id === "auto-cad") {
+    lines.push("- CAD는 도면의 단위와 주요 치수, 부품 간 간섭을 확인하고 확인할 수 없는 항목은 구분하세요.");
+  }
 
   if (category.toolServers.length > 0) {
     lines.push(
@@ -681,6 +687,7 @@ function buildSuccessResult(params: {
     "orchestra.depth": "1",
     "orchestra.category": params.category.id,
     "orchestra.category_label": params.category.label,
+    "orchestra.verification": params.category.verification,
     "orchestra.gpu": params.category.requiresLocalGpu ? "true" : "false",
     "orchestra.rank": String(params.rank),
     "orchestra.route": params.routeId,

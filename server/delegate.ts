@@ -17,9 +17,11 @@ const DEFAULT_CATEGORY_HINT = DEFAULT_CATEGORIES.map((c) => `${c.id}(${c.label})
 export const routeInputSchema = z.object({
   category: z
     .string()
+    .trim()
     .min(1)
+    .default("auto")
     .describe(
-      `작업 카테고리 ID 또는 이름. 기본 목록: ${DEFAULT_CATEGORY_HINT}. 사용자가 설정에서 바꿨을 수 있으며, 맞는 항목이 없으면 현재 목록을 돌려줍니다.`,
+      `작업 카테고리 ID 또는 이름. 기본 목록: ${DEFAULT_CATEGORY_HINT}. 해당 분야가 없으면 auto로 맡기고 제목에 분야를 적으세요. PCB·CAD 등 미등록 작업은 자동 분류합니다.`,
     ),
   taskSummary: z.string().min(1).describe("위임할 작업의 한 줄 요약"),
   inputFiles: z

@@ -71,6 +71,7 @@ type ModelTier = "flagship" | "balanced" | "fast";
 type EffortLevel = "low" | "medium" | "high" | "xhigh";
 
 interface ProfiledModel {
+  modelText: string;
   provider: string;
   providerLabel: string;
   model: string;
@@ -98,6 +99,24 @@ interface ArchetypeSpec {
 }
 
 const ARCHETYPES: Record<string, ArchetypeSpec> = {
+  pcb: {
+    id: "pcb",
+    label: "PCB·회로 설계",
+    weights: { reasoning: 0.5, coding: 0.35, vision: 0.15 },
+    effort: "xhigh",
+  },
+  cad: {
+    id: "cad",
+    label: "CAD·기구 설계",
+    weights: { coding: 0.4, reasoning: 0.35, vision: 0.15, computerUse: 0.1 },
+    effort: "high",
+  },
+  general: {
+    id: "general",
+    label: "종합 판단",
+    weights: { reasoning: 0.55, everyday: 0.2, coding: 0.15, writing: 0.1 },
+    effort: "high",
+  },
   "chore-fast": {
     id: "chore-fast",
     label: "고속·저비용 단순 작업",
@@ -213,6 +232,9 @@ const ARCHETYPES: Record<string, ArchetypeSpec> = {
 };
 
 const CATEGORY_TO_ARCHETYPE: Record<string, string> = {
+  "auto-general": "general",
+  "auto-pcb": "pcb",
+  "auto-cad": "cad",
   git: "chore-fast",
   "file-ops": "chore-fast",
   "run-check": "chore-fast",
@@ -597,6 +619,7 @@ function buildModelProfile(
   };
 
   return {
+    modelText: text,
     provider,
     providerLabel,
     model: model.id,
@@ -696,8 +719,13 @@ function discoverEligibleModels(providers: readonly AutoRankProviderInput[]): {
   return { providerSummaries, models };
 }
 
+function engineeringField(text: string) {
+  if (/(?:\bpcb(?:a|s)?\b|kicad|easyeda|altium|gerber|회로|기판|schematic|circuit board)/i.test(text)) return "pcb";
+  if (/(?:\bcad\b|freecad|openscad|autocad|solidworks|fusion\s*360|cadquery|기구\s*설계|기계\s*설계|캐드|\.step\b)/i.test(text)) return "cad";
+}
+
 /** 카테고리 ID 또는 이름·설명을 분석해 가장 적합한 작업 아키타입을 결정합니다. */
-export function inferCategoryArchetype(category: AutoRankCategoryInput): ArchetypeSpec {
+export function inferCategoryArchetype(category: AutoRankCategoryInput, fallback: "general" | "quick-edit" = "quick-edit"): ArchetypeSpec {
   const mappedId = CATEGORY_TO_ARCHETYPE[category.id];
   if (mappedId && ARCHETYPES[mappedId]) {
     return ARCHETYPES[mappedId]!;
@@ -716,16 +744,18 @@ export function inferCategoryArchetype(category: AutoRankCategoryInput): Archety
   if (/(리뷰|검수|검토|보안|review|audit|security)/.test(text) && !/(이미지|그림|사진|시각|vision|3d|블렌더|blender|메시|모델링|영상|스프라이트)/.test(text)) {
     return ARCHETYPES["code-review"]!;
   }
+  const field = engineeringField(text);
+  if (field) return ARCHETYPES[field]!;
   if (/(ocr|스크린샷|캡처|글자 읽기|글자 인식|screenshot)/.test(text)) {
     return ARCHETYPES["vision-ocr"]!;
   }
   if (/(이미지 인식|이미지 분석|이미지 검수|시각|비전|vision|그림 분석|사진 분석)/.test(text)) {
     return ARCHETYPES["vision-review"]!;
   }
-  if (/(3d|블렌더|blender|스프라이트|영상|애니메이션|동영상|video|mesh|fbx)/.test(text)) {
+  if (/(3d|블렌더|blender|모델링|스프라이트|영상|애니메이션|동영상|video|mesh|fbx)/.test(text)) {
     return ARCHETYPES["visual-complex"]!;
   }
-  if (/(이미지|그림|일러스트|comfyui|인페인트|업스케일|배경 제거|inpaint|upscale)/.test(text)) {
+  if (/(이미지|그림|일러스트|comfyui|인페인트|업스케일|배경 제거|inpaint|upscale|\bimage\b)/.test(text)) {
     return ARCHETYPES["visual-create"]!;
   }
   if (/(버튜버|모션|립싱크|live2d|표정|리깅)/.test(text)) {
@@ -734,7 +764,7 @@ export function inferCategoryArchetype(category: AutoRankCategoryInput): Archety
   if (/(심층|리서치|논문|비교 조사|deep.?research)/.test(text)) {
     return ARCHETYPES["deep-research"]!;
   }
-  if (/(검색|사실 확인|인터넷|뉴스|웹|search)/.test(text)) {
+  if (/(검색|사실 확인|인터넷|뉴스|웹(?!\s*화면)|\bsearch\b)/.test(text)) {
     return ARCHETYPES["web-search"]!;
   }
   if (/(번역|영작|영어|일본어|한국어|translat)/.test(text)) {
@@ -743,7 +773,7 @@ export function inferCategoryArchetype(category: AutoRankCategoryInput): Archety
   if (/(요약|간추|tldr|summar)/.test(text)) {
     return ARCHETYPES.summary!;
   }
-  if (/(git|깃|커밋|푸시|파일 정리|폴더|압축|빌드|테스트 실행|설치|로그 확인|cleanup|commit|push)/.test(text)) {
+  if (/(\bgit\b|깃|커밋|푸시|파일 정리|폴더|압축|빌드|테스트 실행|설치|로그 확인|cleanup|commit|push)/.test(text)) {
     return ARCHETYPES["chore-fast"]!;
   }
   if (/(엑셀|csv|json|통계|차트|데이터|excel|data|sql)/.test(text)) {
@@ -752,10 +782,10 @@ export function inferCategoryArchetype(category: AutoRankCategoryInput): Archety
   if (/(보고서|ppt|pdf|워드|슬라이드|발표|문서|report|slides|docs)/.test(text)) {
     return ARCHETYPES.documents!;
   }
-  if (/(글쓰기|다듬기|대사|이메일|프롬프트|교정|카피|대본|writing|copy|prompt)/.test(text)) {
+  if (/(글쓰기|다듬기|대사|이메일|프롬프트|교정|카피|대본|writing|\bcopy|prompt)/.test(text)) {
     return ARCHETYPES.writing!;
   }
-  if (/(ui|웹 화면|프론트|css|html|디자인|frontend|홈페이지)/.test(text)) {
+  if (/(\bui\b|웹 화면|프론트|css|html|디자인|frontend|홈페이지)/.test(text)) {
     return ARCHETYPES["ui-web"]!;
   }
   if (/(설계|기획|계획|아키텍처|버그|오류|에러|디버깅|원인|plan|debug|bug|error)/.test(text)) {
@@ -768,7 +798,7 @@ export function inferCategoryArchetype(category: AutoRankCategoryInput): Archety
     return ARCHETYPES["visual-complex"]!;
   }
 
-  return ARCHETYPES["quick-edit"]!;
+  return ARCHETYPES[fallback]!;
 }
 
 /** 새 카테고리의 이름·설명으로 완료 전 확인 방식을 추정합니다. */
@@ -782,6 +812,8 @@ export function inferVerification(category: AutoRankCategoryInput): Verification
     case "coding":
       return "code";
     case "ui-web":
+    case "pcb":
+    case "cad":
     case "documents":
     case "visual-create":
     case "visual-complex":
@@ -844,6 +876,12 @@ function scoreModelForArchetype(
       model.scores.search,
     );
     score = score * 0.8 + peak * 0.2;
+  }
+
+  if (archetype.id === "pcb" || archetype.id === "cad") {
+    // 설계 작업에서 비슷한 점수라면 고성능 GPT를 우선하는 배정 정책입니다.
+    if (model.vendor === "openai" && model.tier === "flagship") score += 4;
+    if (engineeringField(model.modelText) === archetype.id) score += 10;
   }
 
   // 코드 검수처럼 교차 검토가 필요한 작업은 구현 1순위와 다른 회사 모델에 가산점을 줍니다.
@@ -963,6 +1001,13 @@ export function getAutoFallbacks(
 const modelKey = (c: Pick<OrchestratorCandidate, "provider" | "model">) =>
   `${c.provider.trim()}/${c.model.trim()}`.toLowerCase();
 
+// 미분류 작업에서만 모델 설명과 공통인 전문 용어를 비교합니다. 원문은 서버에 저장하지 않습니다.
+function domainTerms(text: string) {
+  const words = text.toLowerCase().match(/[a-z][a-z0-9]{3,}|[가-힣]{2,}/g) ?? [];
+  return new Set(words.filter((word) =>
+    !/^(automatic|auto|model|task|with|from|that|this|your|work|tool|작업|수행|모델|자동|전문|요청|분석|처리|지원|최신)$/.test(word)));
+}
+
 /**
  * 현재 Paseo에 설치·준비된 프로바이더와 모델 목록을 분석해 카테고리별 최적 모델 순위를 자동 추천합니다.
  *
@@ -979,12 +1024,14 @@ export function recommendCategoryRankings(input: {
   fallbacksOnly?: boolean;
   unhealthyModels?: ReadonlySet<string>;
   generatedAt?: string;
+  taskText?: string;
 }): AutoRankResult {
   const strategy: AutoRankStrategy = input.strategy ?? "balanced";
   const maxCandidates = Math.max(1, Math.min(6, input.maxCandidates ?? 3));
   const generatedAt = input.generatedAt ?? new Date().toISOString();
 
   const { providerSummaries, models } = discoverEligibleModels(input.providers);
+  const terms = input.taskText ? domainTerms(input.taskText) : undefined;
   const distinctPools = new Set(models.map((m) => quotaKey(m.quotaPool, m.provider)));
 
   // 교차 코드 검수(code-review) 다양성을 위해 코딩 1순위 벤더를 먼저 파악합니다.
@@ -1009,7 +1056,9 @@ export function recommendCategoryRankings(input: {
           strategy,
           codingTopVendor,
           input.unhealthyModels,
-        ),
+        ) + (terms && archetype.id === "general"
+          ? Math.min(18, [...domainTerms(model.modelText)].filter((word) => terms.has(word)).length * 9)
+          : 0),
       }))
       .sort((a, b) => {
         if (Math.abs(b.score - a.score) > 0.001) {

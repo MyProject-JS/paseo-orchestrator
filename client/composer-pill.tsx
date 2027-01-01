@@ -2,7 +2,8 @@ import type {
   PluginComposerPillItemProps,
   PluginComposerPillPopoverProps,
 } from "@getpaseo/plugin/client";
-import { useAgent, useSettings } from "@getpaseo/plugin/client";
+import type { PluginAgentSnapshot } from "@getpaseo/plugin";
+import { useAgent, useAgents, useSettings } from "@getpaseo/plugin/client";
 import { ComposerPill, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -15,16 +16,63 @@ import {
   rankCandidates,
 } from "../shared/orchestrator";
 
+function busy(agent: PluginAgentSnapshot) {
+  return agent.status === "running" || agent.status === "initializing" || agent.backgroundWork?.count > 0;
+}
+
+function useWorkers(hostId: string, parentId: string, runningOnly = false) {
+  return useAgents({
+    hosts: [hostId],
+    where: (agent) => agent.parentAgentId === parentId && !agent.background &&
+      (!runningOnly || busy(agent)),
+    orderBy: (a, b) => Number(busy(b)) - Number(busy(a)) || b.updatedAt.localeCompare(a.updatedAt),
+  });
+}
+
+function modelName(agent: PluginAgentSnapshot) {
+  return agent.model ? getShortModelName(agent.model) : agent.provider + " · 모델 확인 중";
+}
+
+function WorkerRow({ worker, theme }: {
+  worker: ReturnType<typeof useWorkers>[number];
+  theme: PluginComposerPillPopoverProps["theme"];
+}) {
+  const agent = useAgent(worker);
+  if (!agent) return null;
+  const status = agent.status === "error" ? "오류"
+    : agent.attentionReason === "permission" ? "승인 대기"
+    : agent.status === "initializing" ? "시작 중"
+    : agent.status === "running" ? "작업 중"
+    : agent.backgroundWork?.count ? "백그라운드 작업 중"
+    : agent.status === "closed" ? "종료"
+    : agent.attentionReason === "finished" ? "작업 종료" : "대기";
+  const rank = agent.labels["orchestra.rank"];
+  const category = agent.labels["orchestra.category_label"];
+  return (
+    <View style={{ gap: 3, paddingVertical: 6 }}>
+      <Text style={{ color: theme.colors.foreground, fontWeight: "600", fontSize: theme.fontSize?.base ?? 14 }}>
+        {modelName(agent)} · {status}
+      </Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+        {[category, rank && rank + "순위", agent.title].filter(Boolean).join(" · ")}
+      </Text>
+    </View>
+  );
+}
+
 /**
  * 팝오버를 열어 현재 워크스페이스의 오케스트라 ON/OFF 전환 및 순위 요약을 보여줍니다.
  */
 function OrchestratorPopover({
   theme,
   host,
+  agentId,
   workspaceId,
   close,
 }: PluginComposerPillPopoverProps) {
   const settings = useSettings(orchestratorSettings);
+  const workers = useWorkers(host.id, agentId);
+  const mainModel = useAgent(agentId, modelName);
   const catalog = useCatalog(host.id, settings).data;
   const unavailableModels = new Set(catalog?.unavailableModels);
   const toast = useToast();
@@ -235,6 +283,10 @@ function OrchestratorPopover({
       ) : null}
 
       <ScrollView style={styles.scroll}>
+        <Text style={styles.groupTitle}>이 대화의 담당 모델</Text>
+        <Text style={styles.catLabel}>총괄 · {mainModel ?? "확인 중"}</Text>
+        {workers.map((worker) => <WorkerRow key={worker.key} worker={worker} theme={theme} />)}
+        {!workers.length ? <Text style={styles.hint}>위임한 작업이 없습니다.</Text> : null}
         {groupCategories(values.categories).map((group) => (
           <View key={group.name}>
             <Text style={styles.groupTitle}>
@@ -279,15 +331,18 @@ function OrchestratorPopover({
 
 /**
  * 입력창 위 Composer Pill 아이템.
- * 워커 에이전트 탭에서는 숨기고, 메인 에이전트 탭에서만 ON/OFF 상태를 보여줍니다.
+ * 총괄 탭에서 진행 중인 작업의 모델을 표시합니다. 모델 호출이나 별도 조회는 하지 않습니다.
  */
 export function OrchestratorComposerPill({
+  host,
   workspaceId,
   agentId,
   openPopover,
 }: PluginComposerPillItemProps) {
   const settings = useSettings(orchestratorSettings);
   const role = useAgent(agentId, (agent) => agent.labels?.["orchestra.role"]);
+  const running = useWorkers(host.id, agentId, true);
+  const first = useAgent(running[0] ?? agentId, (agent) => busy(agent) ? modelName(agent) : null);
 
   if (!workspaceId || !agentId || role === "worker") {
     return null;
@@ -300,7 +355,8 @@ export function OrchestratorComposerPill({
   return (
     <ComposerPill
       icon="Workflow"
-      label={activeHere ? "오케스트라 ON" : "오케스트라 OFF"}
+      label={!activeHere ? "오케스트라 OFF" : !first ? "오케스트라 ON"
+        : `오케스트라 · ${first}${running.length > 1 ? " +" + (running.length - 1) : ""}`}
       title="오케스트레이터 순위 요약 및 워크스페이스 전환"
       onPress={() => openPopover(OrchestratorPopover)}
     />

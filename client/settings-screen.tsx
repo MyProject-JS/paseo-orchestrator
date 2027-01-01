@@ -1125,7 +1125,7 @@ export function OrchestratorSettingsScreen({ theme, layout, host }: PluginSurfac
         <SettingsCard>
           <SettingsSwitch
             label="새 모델을 자동 예비 후보로 사용"
-            hint="배정할 때마다 활성 공급자의 미등록 모델을 한도 지갑별로 하나씩 저장 순위 뒤에 추가합니다. 직접 편집한 순위는 각 작업에서 켤 수 있습니다."
+            hint="저장 순위 뒤에 한도 지갑별로 예비 모델을 하나씩 추가합니다. PCB·CAD 등 미등록 작업도 배정할 때 자동으로 순위를 정합니다. 직접 편집한 순위는 각 작업에서 켤 수 있습니다."
             value={values.autoFallbacks}
             disabled={settings.saving}
             onValueChange={(next) => void saveNext({ ...values, autoFallbacks: next })}

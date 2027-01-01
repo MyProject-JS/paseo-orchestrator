@@ -17,6 +17,7 @@ import {
   orchestratorSettings,
   rankCandidates,
   resetHealthRpc,
+  verificationSchema,
   type OrchestraTimelineData,
   type OrchestratorCategory,
   type OrchestratorSettingsValues,
@@ -42,6 +43,7 @@ import {
   type RouteInput,
 } from "./server/delegate";
 import { serveRouteLink } from "./server/route-link";
+import { planRouteCategory } from "./server/auto-category";
 import { exhaustedPoolOf, WorkerHealthTracker } from "./server/telemetry";
 import { formatWorkerResult, judgeWorkerTurn, type TurnItem } from "./server/worker-report";
 import { loadToolServerRegistry, selectToolServers } from "./server/tool-servers";
@@ -561,7 +563,7 @@ export default function contribute(server: PluginServerContext) {
   const assignRoute = async (
     input: RouteInput,
     { agent, paseo }: RouteCaller,
-    { releaseOwn = true, creating = false } = {},
+    { releaseOwn = true, creating = false, instructions = "" } = {},
   ): Promise<{ error: string } | { result: ResolveRouteResult }> => {
     const currentSettings = await settings.read();
     if (currentSettings.status !== "ready") {
@@ -598,11 +600,12 @@ export default function contribute(server: PluginServerContext) {
     const nowMs = Date.now();
     pruneExpiredReservations(nowMs);
 
-    const matched = matchCategory(values.categories, input.category);
+    const plan = planRouteCategory(values, rankProviders, input.category, input.taskSummary, instructions);
+    const matched = matchCategory(plan.settings.categories, plan.categoryQuery);
     const resolvedCategoryId =
       matched.kind === "exact" || matched.kind === "single"
         ? matched.category.id
-        : input.category.trim().toLowerCase();
+        : plan.categoryQuery.trim().toLowerCase();
 
     // 직전 create_agent가 실패해 같은 에이전트가 재시도하는 경우 본인 이전 예약만 먼저 해제합니다.
     const previousRoute = input.retryOf ? recentRoutes.get(input.retryOf) : undefined;
@@ -728,11 +731,11 @@ export default function contribute(server: PluginServerContext) {
 
     const routeId = `rt_${randomUUID().slice(0, 8)}`;
     const result = resolveCandidateForCategory({
-      settings: values,
+      settings: plan.settings,
       autoFallbacks: matched.kind === "exact" || matched.kind === "single"
         ? liveFallbacks(rankProviders, values, [matched.category])[resolvedCategoryId]
         : undefined,
-      categoryQuery: input.category,
+      categoryQuery: plan.categoryQuery,
       taskSummary: input.taskSummary,
       workspaceId: agent.workspaceId,
       callerIsWorker,
@@ -821,7 +824,9 @@ export default function contribute(server: PluginServerContext) {
     input: delegateInputSchema,
     execute: (input, context) =>
       delegateTask(input, context, {
-        assign: (routeInput) => assignRoute(routeInput, context, { releaseOwn: false, creating: true }),
+        assign: (routeInput) => assignRoute(routeInput, context, {
+          releaseOwn: false, creating: true, instructions: input.instructions,
+        }),
         release: releaseRoute,
         confirm: settleReservation,
         markUncertain: (routeId) => {
@@ -1296,7 +1301,7 @@ export default function contribute(server: PluginServerContext) {
     const report = judgeWorkerTurn(
       outcome,
       await readTurnItems(agent.id, turnId, paseo),
-      category?.verification,
+      category?.verification ?? verificationSchema.safeParse(labels["orchestra.verification"]).data,
       backgroundWorkCount,
     );
     const { verdict } = report;

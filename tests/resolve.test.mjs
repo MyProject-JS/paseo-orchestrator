@@ -67,6 +67,7 @@ const {
 const { matchCategory, resolveCandidateForCategory } = requireCjs(
   path.join(outDir, "server", "resolve.js"),
 );
+const { planRouteCategory } = requireCjs(path.join(outDir, "server", "auto-category.js"));
 const { loadToolServerRegistry, selectToolServers } = requireCjs(
   path.join(outDir, "server", "tool-servers.js"),
 );
@@ -1740,6 +1741,51 @@ test("32. 검수·탐색 작업에는 읽기 전용 지시만 붙고, 새 카테
   assert.equal(infer("코드 리뷰", "변경 사항 검수"), "audit");
 });
 
+test("등록된 순위·수동 지정·전용 작업 규칙을 유지하고 미등록 설계 작업만 임시로 순위를 만든다", () => {
+  const settings = baseSettings();
+  const original = structuredClone(settings);
+  const plan = (query, title, details) => planRouteCategory(settings, FULL_HOST_PROVIDERS, query, title, details);
+  for (const [query, summary, id] of [
+    ["auto", "KiCad 회로도 설계", "auto-pcb"],
+    ["PCB", "배선 최적화", "auto-pcb"],
+    ["자동", "FreeCAD 3D 모델링", "auto-cad"],
+    ["산업 디자인", "기계 설계 CAD", "auto-cad"],
+  ]) {
+    const result = plan(query, summary);
+    const category = result.settings.categories.at(-1);
+    assert.equal(result.categoryQuery, id);
+    assert.equal(category.id, id);
+    assert.equal(category.candidates[0].model, "gpt-6.3-astra");
+    assert.equal(category.verification, "visual");
+    assert.equal(category.requiresLocalGpu, false);
+  }
+  assert.equal(plan("auto", "도면 작성", "KiCad로 PCB를 그려주세요").categoryQuery, "auto-pcb");
+  assert.equal(plan("auto", "Blender로 기판 모델링").categoryQuery, "blender-3d");
+  assert.equal(plan("auto", "이미지 배경 제거").categoryQuery, "image-edit");
+  assert.equal(plan("auto", "구현 코드 검수").categoryQuery, "code-review");
+  assert.equal(plan("coding", "PCB 배선").categoryQuery, "coding");
+  assert.equal(plan("image", "PCB 배선").categoryQuery, "image");
+  assert.deepEqual(settings, original);
+  const off = { ...settings, autoFallbacks: false };
+  assert.equal(planRouteCategory(off, FULL_HOST_PROVIDERS, "PCB", "기판").settings, off);
+  const custom = { ...settings, categories: [...settings.categories, {
+    ...settings.categories[0], id: "my-board", aliases: ["pcb"],
+  }] };
+  assert.equal(planRouteCategory(custom, FULL_HOST_PROVIDERS, "auto", "기판 설계").categoryQuery, "my-board");
+});
+
+test("미분류 분야도 모델 설명의 전문 용어와 현재 사용 가능 여부로 순위를 만든다", () => {
+  const specialist = { provider: "future", enabled: true, status: "ready", models: [
+    { id: "orbit-pro", label: "Pro", description: "spectroscopy astronomy" },
+  ] };
+  const pick = (status) => planRouteCategory(baseSettings(),
+    [...FULL_HOST_PROVIDERS, { ...specialist, status }], "auto", "astronomy spectroscopy",
+  ).settings.categories.at(-1);
+  assert.equal(pick("ready").id, "auto-general");
+  assert.equal(pick("ready").candidates[0].provider, "future");
+  assert.ok(pick("offline").candidates.every((c) => c.provider !== "future"));
+});
+
 test("33. 다른 플러그인도 배정 연결로 같은 한도·최근 실패·GPU 기준을 적용받는다", async () => {
   const hooks = new Map();
   const cleanup = contribute({
@@ -1794,7 +1840,12 @@ test("33. 다른 플러그인도 배정 연결로 같은 한도·최근 실패·
     assert.match(coding.rules.join(), /결과 확인/);
     assert.doesNotMatch(coding.rules.join(), /첫 줄 형식|ORCHESTRA_WORKER/);
     assert.equal((await route("coding", { callerAgentId: "off" })).status, "inactive");
-    assert.equal((await route("없는 유형")).status, "inactive");
+    assert.equal((await route("없는 유형")).labels["orchestra.category"], "auto-general");
+    const pcb = await route("auto", { taskSummary: "PCB 설계" });
+    assert.equal(model(pcb), "codex/gpt-6.3-astra");
+    assert.match(pcb.rules.join(), /ERC·DRC/);
+    const spare = await route("pcb", { failures: [{ model: model(pcb), error: "usage limit reached" }] });
+    assert.notEqual(spare.choice.provider, "codex");
     assert.equal((await ask("{")).status, "inactive");
     assert.equal(model(await route("code-review", { authorModels: ["claude/claude-opus-5-6"] })), "antigravity/gemini-4-neon");
 
@@ -1808,6 +1859,7 @@ test("33. 다른 플러그인도 배정 연결로 같은 한도·최근 실패·
 
     // 앞에서 예약한 GPU 자리를 돌려주어야 다음 작업이 시작됩니다.
     assert.equal((await route("image-generate")).status, "busy");
+    assert.equal((await route("auto", { taskSummary: "Blender 3D 모델링" })).status, "busy");
     await ask({ type: "release", routeId: gpu.routeId });
     const image = await route("image-generate");
     assert.equal(image.status, "ok");
@@ -2182,6 +2234,11 @@ test("36. delegate_task는 거부된 모델을 건너뛰어 작업자를 만들�
     let finishCreate;
     createError = () => null;
     const create = paseo.agents.create;
+    const board = await delegate({ category: undefined, title: "도면", instructions: "KiCad로 회로 설계" });
+    assert.equal(board.structuredContent.category, "auto-pcb");
+    assert.equal(created.at(-1).labels["orchestra.verification"], "visual");
+    await end(board.structuredContent.agentId, "작업 종료");
+    assert.match(sent.at(-1).text, /검증 결과를 적지 않았습니다/);
     const pendingRoutes = [];
     paseo.agents.create = (options) => {
       pendingRoutes.push(options.labels["orchestra.route"]);
